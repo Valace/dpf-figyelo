@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<title>DPF Figyelő</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#2a313c;--ink:#e6edf3;--mute:#8b949e;--blue:#3b9cff;--green:#3fd06b;--orange:#ff9a3c;--red:#ff4d4f;--yellow:#f2c230}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + 72px) env(safe-area-inset-left)}
+header{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+header h1{font-size:20px;margin:0;color:var(--yellow);flex:1}
+button{font:inherit;color:var(--ink);background:#21262d;border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-height:44px;cursor:pointer}
+button.pri{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+button.dang{background:#3a1416;border-color:#6b2226;color:#ffb3b5}
+button:disabled{opacity:.5}
+input,select{font:16px/1.2 inherit;color:var(--ink);background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:8px;min-height:40px;width:100%}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--red);flex:none}
+.dot.on{background:var(--green)}
+#status{font-size:13px;color:var(--mute);padding:6px 14px}
+#banner{margin:10px 12px;border-radius:14px;padding:14px;text-align:center;font-size:22px;font-weight:700;background:#30363d}
+#banner.ok{background:#1f7a3a}#banner.regen{background:#c62f33;animation:pulse 1.2s infinite}#banner.off{background:#30363d;color:var(--mute)}
+@keyframes pulse{50%{filter:brightness(1.35)}}
+@media (prefers-reduced-motion:reduce){#banner.regen{animation:none}}
+main{padding:0 12px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.card h3{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--mute)}
+.big{font-size:32px;font-weight:700;line-height:1.1;white-space:nowrap}
+.big small{font-size:14px;color:var(--mute);font-weight:500;margin-left:3px}
+.sub{font-size:13px;color:var(--mute);margin-top:4px}
+.b{color:var(--blue)}.g{color:var(--green)}.o{color:var(--orange)}.r{color:var(--red)}
+.wide{grid-column:1/-1}
+canvas.spark{width:100%;height:70px;display:block;margin-top:6px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row>*{flex:1 1 auto}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#0b0f14;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:6}
+nav button{flex:1;border:0;border-radius:0;background:none;color:var(--mute);min-height:56px}
+nav button.act{color:var(--yellow);font-weight:700}
+section{display:none;padding-top:8px}section.act{display:block}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+td.n{text-align:right;white-space:nowrap}
+.scroll{overflow-x:auto}
+pre{background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+h2{font-size:17px;margin:18px 0 8px}
+.note{font-size:13px;color:var(--mute)}
+.hit{background:#2b3d1f}
+#mapTable input,#mapTable select{padding:6px;font-size:16px}#mapTable select{min-width:78px}#mapTable td{padding:4px 3px}
+.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:99px;background:#21262d;border:1px solid var(--line)}
+.pill.g{border-color:#2b6b3d}.pill.r{border-color:#6b2226}
+label.chk{display:flex;gap:8px;align-items:center;min-height:40px}
+label.chk input{width:22px;min-height:22px}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>DPF Figyelő</h1>
+  <button class="pri" id="btnConnect">Csatlakozás</button>
+</header>
+<div id="status">Nincs kapcsolat. Bluefy böngészőben nyisd meg, gyújtás ráadva.</div>
+<div id="banner" class="off">Nincs kapcsolat</div>
+
+<main>
+<section id="tab-live" class="act">
+  <div class="grid">
+    <div class="card"><h3>Korom – számított</h3><div class="big b" id="v-sootCalc">–<small>g</small></div></div>
+    <div class="card"><h3>Korom – mért</h3><div class="big g" id="v-sootMeas">–<small>g</small></div><div class="sub" id="v-ratio">mért/számított: –</div></div>
+    <div class="card wide"><h3>Korom (kék: számított, zöld: mért)</h3><canvas class="spark" id="sp-soot"></canvas></div>
+    <div class="card"><h3>Km az utolsó regen óta</h3><div class="big" id="v-distRegen">–<small>km</small></div><div class="sub" id="v-timeRegen">idő: –</div></div>
+    <div class="card"><h3>Hamu</h3><div class="big b" id="v-ash">–<small>g</small></div><div class="sub" id="v-odo">km-óra: –</div></div>
+    <div class="card"><h3>Hőm. DPF előtt</h3><div class="big b" id="v-tBefore">–<small>°C</small></div><div class="sub" id="v-tAfter">után: –</div></div>
+    <div class="card"><h3>Nyomáskülönbség</h3><div class="big" id="v-dp">–<small>hPa</small></div><div class="sub" id="v-tSurface">felület: –</div></div>
+    <div class="card wide"><h3>DPF előtti hőmérséklet</h3><canvas class="spark" id="sp-temp"></canvas></div>
+    <div class="card"><h3>Fordulat / sebesség</h3><div class="big" id="v-rpm">–<small>1/min</small></div><div class="sub" id="v-speed">– km/h</div></div>
+    <div class="card"><h3>Hűtőfolyadék / olaj</h3><div class="big" id="v-coolant">–<small>°C</small></div><div class="sub" id="v-oil">olaj: –</div></div>
+    <div class="card wide"><h3>Regenerálás</h3><div id="v-regen" class="sub">–</div></div>
+  </div>
+</section>
+
+<section id="tab-log">
+  <div class="card">
+    <h3>Összegzés</h3>
+    <div id="summary" class="sub">Még nincs rögzített regenerálás.</div>
+  </div>
+  <h2>Regenerálások</h2>
+  <div class="scroll"><table id="logTable"><thead><tr><th>Kezdés</th><th>Időtartam</th><th>Intervallum</th><th>Korom előtte → után (sz./m.)</th><th>Max °C</th><th>Állapot</th></tr></thead><tbody></tbody></table></div>
+  <h2>Export</h2>
+  <div class="row">
+    <button id="btnCsvRegen">Regenerálások CSV</button>
+    <button id="btnCsvSamples">Mérési minták CSV</button>
+  </div>
+  <p class="note" id="sampleInfo"></p>
+  <div class="row"><button class="dang" id="btnClear">Napló törlése</button></div>
+</section>
+
+<section id="tab-set">
+  <h2>Beállítások</h2>
+  <label class="chk"><input type="checkbox" id="optBeep" checked> Hangjelzés regenerálás indulásakor és végén</label>
+  <label class="chk"><input type="checkbox" id="optSpeech" checked> Hangos bemondás (magyarul)</label>
+  <label class="chk"><input type="checkbox" id="optWake" checked> Képernyő ébren tartása</label>
+  <label class="chk"><input type="checkbox" id="optExt"> Kiterjesztett diagnosztikai munkamenet (1003) – csak ha az alap nem ad adatot</label>
+  <div class="row"><button id="btnTestAlarm">Riasztás kipróbálása</button></div>
+
+  <h2>Adatforrások (DID-ek)</h2>
+  <p class="note">Kapcsolódáskor az app végigpróbálja az ismert VAG lekérdezéseket, és az első hihető választ használja. Itt felülírhatod: DID (4 hex), dekódolás, szorzó, eltolás. Ellenőrzéshez: gyújtás ráadva, álló motor – hasonlítsd a DPF Scan utolsó értékeihez (pl. hamu 102,40 g).</p>
+  <div class="scroll"><table id="mapTable"><thead><tr><th>Jel</th><th>DID</th><th>Dekód.</th><th>Szorzó</th><th>Eltolás</th><th>Nyers</th><th>Érték</th></tr></thead><tbody></tbody></table></div>
+  <div class="row"><button id="btnSaveMap">Mentés</button><button id="btnReprobe">Újrapróbálás (auto)</button><button id="btnResetMap">Alapértelmezés</button></div>
+
+  <h2>DID-kereső</h2>
+  <p class="note">Ismeretlen értékek (pl. hőmérséklet, nyomáskülönbség) megkereséséhez. Add meg a tartományt, és – ha tudod – a DPF Scan-ben látott értéket: a találatok kiemelve jelennek meg. Álló motornál, gyújtással érdemes futtatni, mert akkor az értékek nem változnak.</p>
+  <div class="grid">
+    <label class="note">Első DID (hex)<input id="scFrom" value="2080" maxlength="4"></label>
+    <label class="note">Utolsó DID (hex)<input id="scTo" value="20FF" maxlength="4"></label>
+    <label class="note">Keresett érték<input id="scTarget" placeholder="pl. 244" inputmode="decimal"></label>
+    <label class="note">Tűrés ±<input id="scTol" value="2" inputmode="decimal"></label>
+  </div>
+  <div class="row"><button id="btnScan" class="pri">Keresés indítása</button><button id="btnScanStop">Leállítás</button></div>
+  <p class="note" id="scanInfo"></p>
+  <div class="scroll"><table id="scanTable"><thead><tr><th>DID</th><th>Nyers</th><th>Lehetséges értelmezések</th></tr></thead><tbody></tbody></table></div>
+
+  <h2>Konzol</h2>
+  <div class="row"><input id="conCmd" placeholder="pl. 22208B vagy ATRV" aria-label="Parancs"><button id="btnCon">Küldés</button></div>
+  <pre id="conLog"></pre>
+</section>
+</main>
+
+<nav>
+  <button data-tab="live" class="act">Élő</button>
+  <button data-tab="log">Napló</button>
+  <button data-tab="set">Beállítások</button>
+</nav>
+
+<script>
+{
+/* ---------- Jel-katalógus: ismert VAG EA288 DID-jelöltek ----------
+   Források: t6forum.com (T6 2.0 TDI EA288, Torque custom PID-ek), tdiclub, tx-board.de.
+   k10 = (nyers u16 - 2731) / 10 °C (tized Kelvin). */
+const SIGNALS = {
+  sootCalc:{label:'Korom – számított',unit:'g',min:0,max:120,fast:true,cands:[['208B','u16',0.01,0],['114F','u16',0.01,0]]},
+  sootMeas:{label:'Korom – mért',unit:'g',min:-20,max:120,fast:true,cands:[['208C','s16',0.01,0],['114E','s16',0.01,0]]},
+  distRegen:{label:'Km utolsó regen óta',unit:'km',min:0,max:20000,fast:true,cands:[['208D','u16',0.1,0],['1156','u32',0.001,0]]},
+  timeRegen:{label:'Idő utolsó regen óta',unit:'perc',min:0,max:1e6,fast:false,cands:[['2089','u16',1,0],['115E','u32',1/60,0]]},
+  regenDur:{label:'Regenerálás időtartama',unit:'s',min:0,max:100000,fast:true,cands:[['207D','u16',1,0]]},
+  ash:{label:'Hamu',unit:'g',min:0,max:400,fast:false,cands:[['406C','u16',0.01,0],['178C','u16',0.1,0]]},
+  tBefore:{label:'Hőm. DPF előtt',unit:'°C',min:-40,max:1100,fast:true,cands:[['11B2','k10',1,0]]},
+  tAfter:{label:'Hőm. DPF után',unit:'°C',min:-40,max:1100,fast:true,cands:[['10F9','k10',1,0]]},
+  tSurface:{label:'Hőm. DPF felület',unit:'°C',min:-40,max:1100,fast:true,cands:[]},
+  dp:{label:'Nyomáskülönbség',unit:'hPa',min:-50,max:1000,fast:true,cands:[]},
+  oilTemp:{label:'Olajhőmérséklet',unit:'°C',min:-40,max:200,fast:false,cands:[['11BE','k10',1,0]]},
+  fuelRegen:{label:'Üzemanyag regen óta',unit:'l',min:0,max:5000,fast:false,cands:[['20D8','u16',0.01,0]]},
+  odo:{label:'Km-óra',unit:'km',min:0,max:2e6,fast:false,cands:[['295A','u24',1,0]]}
+};
+const DECODERS = {
+  u8:b=>b[0], s8:b=>(b[0]<<24)>>24,
+  u16:b=>b.length<2?NaN:(b[0]<<8)|b[1],
+  s16:b=>b.length<2?NaN:(((b[0]<<8)|b[1])<<16)>>16,
+  u24:b=>b.length<3?NaN:(b[0]<<16)|(b[1]<<8)|b[2],
+  u32:b=>b.length<4?NaN:((b[0]<<24)>>>0)+((b[1]<<16)|(b[2]<<8)|b[3]),
+  k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
+};
+const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2', 0xfff0, 0xffe0, 0x18f0, '0000ffe0-0000-1000-8000-00805f9b34fb'];
+
+/* ---------- Segédek ---------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmt = (v, d=1) => (v==null || Number.isNaN(v)) ? '–' : Number(v).toLocaleString('hu-HU',{minimumFractionDigits:d,maximumFractionDigits:d});
+const fmtDur = s => { if (s==null) return '–'; s=Math.round(s); const m=Math.floor(s/60), ss=s%60; return m ? `${m} p ${ss} mp` : `${ss} mp`; };
+const fmtTime = t => new Date(t).toLocaleString('hu-HU',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+const store = {
+  get(k, d){ try { const v = localStorage.getItem('dpf.'+k); return v==null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v){ try { localStorage.setItem('dpf.'+k, JSON.stringify(v)); } catch {} }
+};
+function setStatus(t){ $('status').textContent = t; }
+function conLog(t){ const p=$('conLog'); p.textContent = (p.textContent + t + '\n').slice(-6000); p.scrollTop = p.scrollHeight; }
+
+/* ---------- IndexedDB: mérési minták ---------- */
+const idb = {
+  db:null, mem:[],
+  async open(){
+    try {
+      this.db = await new Promise((res, rej) => {
+        const r = indexedDB.open('dpf-figyelo', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('samples', {keyPath:'ts'});
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      });
+    } catch { this.db = null; }
+  },
+  add(s){
+    if (!this.db) { this.mem.push(s); if (this.mem.length > 20000) this.mem.shift(); return; }
+    try { this.db.transaction('samples','readwrite').objectStore('samples').put(s); } catch { this.mem.push(s); }
+  },
+  async all(){
+    if (!this.db) return this.mem.slice();
+    return new Promise(res => { const r = this.db.transaction('samples').objectStore('samples').getAll(); r.onsuccess = () => res(r.result.concat(this.mem)); r.onerror = () => res(this.mem.slice()); });
+  },
+  async count(){
+    if (!this.db) return this.mem.length;
+    return new Promise(res => { const r = this.db.transaction('samples').objectStore('samples').count(); r.onsuccess = () => res(r.result + this.mem.length); r.onerror = () => res(this.mem.length); });
+  },
+  async clear(){ this.mem = []; if (this.db) await new Promise(res => { const t = this.db.transaction('samples','readwrite'); t.objectStore('samples').clear(); t.oncomplete = res; t.onerror = res; }); }
+};
+
+/* ---------- ELM327 BLE kapcsolat ---------- */
+class Elm {
+  constructor(){ this.dev=null; this.tx=null; this.rx=null; this.buf=''; this.waiter=null; this.queue=Promise.resolve(); this.enc=new TextEncoder(); this.dec=new TextDecoder(); }
+  async connect(device){
+    this.dev = device;
+    const server = await device.gatt.connect();
+    let tx=null, rx=null;
+    for (const s of SVC) {
+      let svc; try { svc = await server.getPrimaryService(s); } catch { continue; }
+      let chars; try { chars = await svc.getCharacteristics(); } catch { continue; }
+      for (const c of chars) {
+        if (!rx && (c.properties.notify || c.properties.indicate)) rx = c;
+        if (!tx && (c.properties.write || c.properties.writeWithoutResponse)) tx = c;
+      }
+      if (tx && rx) break; tx = rx = null;
+    }
+    if (!tx || !rx) throw new Error('Nem található ELM327 soros szolgáltatás az adapteren.');
+    if (this.rx && this.handler) this.rx.removeEventListener('characteristicvaluechanged', this.handler);
+    this.handler = this.handler || (e => this.onData(e.target.value));
+    this.tx = tx; this.rx = rx;
+    rx.addEventListener('characteristicvaluechanged', this.handler);
+    await rx.startNotifications();
+  }
+  onData(dv){
+    this.buf += this.dec.decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
+    if (this.buf.includes('>') && this.waiter) { const r = this.buf; this.buf=''; const w=this.waiter; this.waiter=null; w(r); }
+  }
+  cmd(c, timeout=2500){
+    const run = async () => {
+      this.buf = '';
+      const p = new Promise(res => { this.waiter = res; setTimeout(() => { if (this.waiter===res) { this.waiter=null; res('TIMEOUT'); } }, timeout); });
+      const data = this.enc.encode(c + '\r');
+      for (let i=0; i<data.length; i+=20) {
+        const chunk = data.slice(i, i+20);
+        if (this.tx.properties.writeWithoutResponse && this.tx.writeValueWithoutResponse) await this.tx.writeValueWithoutResponse(chunk);
+        else await this.tx.writeValue(chunk);
+      }
+      return (await p).replace(/>/g,'').trim();
+    };
+    const r = this.queue.then(run, run); this.queue = r.catch(()=>{}); return r;
+  }
+  disconnect(){ try { this.dev?.gatt?.disconnect(); } catch {} }
+}
+
+/* Válasz-értelmezés: egy- és többkeretes (0:,1:,...) formátum, szóközök nélkül */
+function parseHex(raw){
+  const lines = raw.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && !/^(SEARCHING|BUS INIT|STOPPED|OK$)/i.test(l));
+  const multi = lines.some(l => /^[0-9A-F]:/i.test(l));
+  let hex = multi ? lines.filter(l => /^[0-9A-F]:/i.test(l)).map(l => l.slice(2)).join('') : lines.join('');
+  return hex.replace(/\s+/g,'').toUpperCase();
+}
+function hexToBytes(h){ const b=[]; for (let i=0;i+1<h.length;i+=2) b.push(parseInt(h.substr(i,2),16)); return b; }
+
+const elm = new Elm();
+let connected = false, polling = false, extSession = false;
+
+async function readDid(did){
+  for (let attempt=0; attempt<3; attempt++) {
+    const raw = await elm.cmd('22'+did);
+    if (raw === 'TIMEOUT') return {err:'időtúllépés'};
+    const hex = parseHex(raw);
+    if (/NODATA|NO DATA/.test(hex) || /NO DATA/i.test(raw)) return {err:'nincs válasz'};
+    const i = hex.indexOf('62'+did);
+    if (i >= 0) { const bytes = hexToBytes(hex.slice(i+6)); return {bytes, raw:hex.slice(i+6)}; }
+    const n = hex.indexOf('7F22');
+    if (n >= 0) { const nrc = hex.substr(n+4,2); if (nrc === '78') { await sleep(150); continue; } return {err:'NRC '+nrc, nrc}; }
+    if (/\?|ERROR|CAN ERROR|UNABLE/i.test(raw)) return {err:raw.replace(/\s+/g,' ')};
+    return {err:'ismeretlen: '+hex.slice(0,30)};
+  }
+  return {err:'válasz függőben'};
+}
+async function readPid(pid){
+  const raw = await elm.cmd('01'+pid, 1500);
+  const hex = parseHex(raw); const i = hex.indexOf('41'+pid);
+  return i < 0 ? null : hexToBytes(hex.slice(i+4));
+}
+function decode(bytes, dec, factor, offset){ const f = DECODERS[dec]; if (!f) return NaN; return f(bytes)*factor + offset; }
+
+/* ---------- Jel-hozzárendelés ---------- */
+let mapping = store.get('mapping', {});   // key -> {did,dec,factor,offset,auto}
+const values = {}, raws = {};
+async function probe(force){
+  setStatus('Ismert lekérdezések próbálása…');
+  for (const [k, s] of Object.entries(SIGNALS)) {
+    const cur = mapping[k];
+    if (cur && !cur.auto && !force) continue;
+    delete mapping[k];
+    for (const [did, dec, factor, offset] of s.cands) {
+      const r = await readDid(did);
+      if (r.err && r.nrc && ['7F','11','22','33'].includes(r.nrc) && !extSession && $('optExt').checked) { await enterExt(); }
+      const r2 = r.err && extSession ? await readDid(did) : r;
+      if (r2.bytes) {
+        const v = decode(r2.bytes, dec, factor, offset);
+        if (Number.isFinite(v) && v >= s.min && v <= s.max) { mapping[k] = {did, dec, factor, offset, auto:true}; break; }
+      }
+    }
+  }
+  store.set('mapping', mapping); renderMap();
+  const found = Object.keys(mapping).length;
+  setStatus(`Kapcsolódva. ${found}/${Object.keys(SIGNALS).length} jel elérhető.`);
+}
+async function enterExt(){ const r = parseHex(await elm.cmd('1003')); extSession = r.includes('5003'); conLog('1003 → ' + r); }
+
+/* ---------- Kapcsolódás ---------- */
+async function connect(){
+  if (!navigator.bluetooth) { setStatus('Ez a böngésző nem tud Bluetooth-t. iPhone-on a Bluefy böngészőt használd.'); return; }
+  unlockAudio();
+  try {
+    setStatus('Adapter kiválasztása… (IOS-Vlink)');
+    const device = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:SVC});
+    device.addEventListener('gattserverdisconnected', onDisconnect);
+    await elm.connect(device);
+    await initElm();
+    connected = true; $('dot').classList.add('on'); $('btnConnect').textContent = 'Bontás';
+    await probe(false);
+    wake(); startPolling();
+  } catch (e) { setStatus('Hiba: ' + e.message); conLog('HIBA: ' + e.message); }
+}
+async function initElm(){
+  setStatus('ELM327 inicializálása…');
+  const cmds = [['ATZ',4000],['ATE0'],['ATL0'],['ATS0'],['ATH0'],['ATSP6'],['ATAT1'],['ATSH7E0'],['ATCRA7E8']];
+  for (const [c, t] of cmds) { const r = await elm.cmd(c, t||2000); conLog(c + ' → ' + r.replace(/\s+/g,' ')); }
+  const r = await elm.cmd('0100', 4000); conLog('0100 → ' + r.replace(/\s+/g,' '));
+  if (!parseHex(r).includes('4100')) setStatus('Az autó nem válaszol – gyújtás ráadva? Próbálom tovább…');
+}
+async function onDisconnect(){
+  connected = false; polling = false; extSession = false; $('dot').classList.remove('on'); $('btnConnect').textContent = 'Csatlakozás';
+  setBanner('off', 'Nincs kapcsolat');
+  regen.onLost();
+  if (manualDisconnect) { manualDisconnect = false; setStatus('Kapcsolat bontva.'); return; }
+  for (let i=1; i<=5 && !connected; i++) {
+    setStatus(`Kapcsolat megszakadt – újracsatlakozás (${i}/5)…`);
+    await sleep(3000);
+    try { await elm.connect(elm.dev); await initElm(); connected = true; $('dot').classList.add('on'); $('btnConnect').textContent='Bontás'; setStatus('Újra kapcsolódva.'); startPolling(); return; } catch {}
+  }
+  setStatus('Nem sikerült újracsatlakozni. Nyomd meg a Csatlakozás gombot.');
+}
+let manualDisconnect = false;
+$('btnConnect').onclick = () => { if (connected) { manualDisconnect = true; polling = false; elm.disconnect(); } else connect(); };
+
+/* ---------- Lekérdezési ciklus ---------- */
+let cycle = 0, lastSample = 0;
+const hist = {sootCalc:[], sootMeas:[], tBefore:[]};
+let loopP = null;
+async function stopPolling(){ const was = polling; polling = false; if (loopP) await loopP; return was; }
+function startPolling(){ if (loopP) return; polling = true; loopP = pollLoop().finally(() => { loopP = null; }); }
+async function pollLoop(){
+  while (polling && connected) {
+    const t0 = Date.now();
+    try {
+      if (extSession) await elm.cmd('3E00', 800);
+      for (const [k, m] of Object.entries(mapping)) {
+        if (!SIGNALS[k].fast && cycle % 10 !== 0) continue;
+        const r = await readDid(m.did);
+        if (r.bytes) { raws[k] = r.raw; values[k] = decode(r.bytes, m.dec, m.factor, m.offset); }
+        else raws[k] = r.err;
+      }
+      const rpm = await readPid('0C'); if (rpm) values.rpm = ((rpm[0]<<8)|rpm[1])/4;
+      const spd = await readPid('0D'); if (spd) values.speed = spd[0];
+      if (cycle % 5 === 0) { const c = await readPid('05'); if (c) values.coolant = c[0]-40; }
+      cycle++;
+      regen.update(values);
+      render();
+      if (Date.now() - lastSample > 5000) { lastSample = Date.now(); idb.add({ts:lastSample, active:regen.active?1:0, ...pick(values)}); }
+    } catch (e) { conLog('ciklus hiba: ' + e.message); }
+    const dt = Date.now() - t0; if (dt < 1000) await sleep(1000 - dt);
+  }
+}
+const SAMPLE_KEYS = ['odo','rpm','speed','coolant','oilTemp','sootCalc','sootMeas','ash','distRegen','timeRegen','regenDur','tBefore','tAfter','tSurface','dp','fuelRegen'];
+const pick = v => Object.fromEntries(SAMPLE_KEYS.map(k => [k, v[k] ?? null]));
+
+/* ---------- Regenerálás-felismerés és napló ---------- */
+const regen = {
+  active:false, cur:null, log:store.get('log', []), lastDist:null, lastSeenDist:null, pendingEnd:null,
+  isActive(v){
+    if (mapping.regenDur && v.regenDur != null) return v.regenDur > 0;
+    if (v.tBefore != null) return v.tBefore >= 520 && (v.rpm ?? 1) > 0;   // tartalék heurisztika
+    return false;
+  },
+  update(v){
+    const now = Date.now(), act = this.isActive(v), d = v.distRegen;
+    // Távolság-nullázódás: befejezett regenerálás jele
+    if (d != null && this.lastDist != null && this.lastDist > 2 && d < 1) {
+      if (this.pendingEnd) { this.pendingEnd.status = 'befejezett'; this.save(); this.pendingEnd = null; }
+      else if (!this.active && !this.cur) { this.log.unshift({start:now, end:now, dur:null, interval:this.lastDist, status:'befejezett (nem figyelt)'}); this.save(); }
+      else if (this.cur) this.cur.distReset = true;
+    }
+    if (d != null) { if (!this.active) this.lastSeenDist = d; this.lastDist = d; }
+    if (act && !this.active) {
+      this.active = true;
+      this.cur = {start:now, interval:this.lastSeenDist, sootCalc0:v.sootCalc, sootMeas0:v.sootMeas, odo0:v.odo, maxT:v.tBefore ?? null, status:'folyamatban'};
+      alarm('start');
+    } else if (act && this.cur) {
+      if (v.tBefore != null) this.cur.maxT = Math.max(this.cur.maxT ?? -999, v.tBefore);
+      this.cur.dur = (now - this.cur.start)/1000;
+    } else if (!act && this.active) {
+      this.active = false;
+      const e = this.cur; e.end = now; e.dur = v.regenDur > 0 ? v.regenDur : (now - e.start)/1000;
+      e.sootCalc1 = v.sootCalc; e.sootMeas1 = v.sootMeas;
+      e.status = e.distReset || (d != null && d < 1) ? 'befejezett' : 'ellenőrzés…';
+      this.log.unshift(e); this.cur = null;
+      if (e.status !== 'befejezett') { this.pendingEnd = e; setTimeout(() => { if (this.pendingEnd === e) { e.status = 'megszakadt?'; this.pendingEnd = null; this.save(); renderLog(); } }, 60000); }
+      this.save(); alarm('end');
+    }
+    if (this.cur) this.cur.dur = (now - this.cur.start)/1000;
+  },
+  onLost(){
+    if (this.cur) { const e = this.cur; e.end = Date.now(); e.dur = (e.end - e.start)/1000; e.status = 'megszakadt (kapcsolat/motor le)'; this.log.unshift(e); this.cur = null; this.active = false; this.save(); }
+  },
+  save(){ store.set('log', this.log.slice(0, 500)); renderLog(); }
+};
+
+/* ---------- Riasztás ---------- */
+let actx = null;
+function unlockAudio(){ try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch {} }
+function beep(freqs){
+  if (!actx) return; let t = actx.currentTime;
+  for (const f of freqs) { const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = f; o.type = 'square'; g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t+0.02); g.gain.exponentialRampToValueAtTime(0.0001, t+0.28); o.connect(g).connect(actx.destination); o.start(t); o.stop(t+0.3); t += 0.35; }
+}
+function say(txt){ try { if (!$('optSpeech').checked || !window.speechSynthesis) return; const u = new SpeechSynthesisUtterance(txt); u.lang = 'hu-HU'; speechSynthesis.speak(u); } catch {} }
+function alarm(kind){
+  if (kind === 'start') { if ($('optBeep').checked) beep([880,880,1175]); say('Regenerálás indult. Ne állítsd le a motort.'); }
+  else { if ($('optBeep').checked) beep([1175,880]); say('Regenerálás befejeződött.'); }
+}
+$('btnTestAlarm').onclick = () => { unlockAudio(); alarm('start'); };
+
+/* ---------- Ébren tartás ---------- */
+let wakeLock = null;
+async function wake(){ if (!$('optWake').checked) return; try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && connected) wake(); });
+
+/* ---------- Megjelenítés ---------- */
+function setBanner(cls, txt){ const b = $('banner'); b.className = cls; b.textContent = txt; }
+function setVal(id, v, d, unit){ $(id).innerHTML = esc(fmt(v, d)) + (unit ? `<small>${esc(unit)}</small>` : ''); }
+function push(k, v){ if (v == null) return; const a = hist[k]; a.push(v); if (a.length > 300) a.shift(); }
+function render(){
+  const v = values;
+  setBanner(regen.active ? 'regen' : 'ok', regen.active ? 'Regenerálás folyamatban' : 'Normál üzem');
+  setVal('v-sootCalc', v.sootCalc, 2, 'g'); setVal('v-sootMeas', v.sootMeas, 2, 'g');
+  $('v-ratio').textContent = 'mért/számított: ' + (v.sootCalc > 0.5 && v.sootMeas != null ? fmt(v.sootMeas / v.sootCalc, 2) : '–');
+  setVal('v-distRegen', v.distRegen, 1, 'km'); $('v-timeRegen').textContent = 'idő: ' + (v.timeRegen != null ? fmt(v.timeRegen, 0) + ' perc' : '–');
+  setVal('v-ash', v.ash, 2, 'g'); $('v-odo').textContent = 'km-óra: ' + (v.odo != null ? fmt(v.odo, 0) + ' km' : '–');
+  setVal('v-tBefore', v.tBefore, 0, '°C'); $('v-tAfter').textContent = 'után: ' + (v.tAfter != null ? fmt(v.tAfter, 0) + ' °C' : '–');
+  setVal('v-dp', v.dp, 0, 'hPa'); $('v-tSurface').textContent = 'felület: ' + (v.tSurface != null ? fmt(v.tSurface, 0) + ' °C' : '–');
+  setVal('v-rpm', v.rpm, 0, '1/min'); $('v-speed').textContent = (v.speed ?? '–') + ' km/h';
+  setVal('v-coolant', v.coolant, 0, '°C'); $('v-oil').textContent = 'olaj: ' + (v.oilTemp != null ? fmt(v.oilTemp, 0) + ' °C' : '–');
+  const c = regen.cur;
+  $('v-regen').textContent = c ? `Fut: ${fmtDur(c.dur)} · indulás ${fmt(c.sootCalc0,1)} g kormon · előző óta ${fmt(c.interval,1)} km` :
+    (regen.log[0] ? `Utolsó: ${fmtTime(regen.log[0].start)}, ${fmtDur(regen.log[0].dur)}, ${regen.log[0].status}` : 'Még nincs rögzített regenerálás.');
+  push('sootCalc', v.sootCalc); push('sootMeas', v.sootMeas); push('tBefore', v.tBefore);
+  spark('sp-soot', [[hist.sootCalc,'#3b9cff'],[hist.sootMeas,'#3fd06b']]);
+  spark('sp-temp', [[hist.tBefore,'#ff9a3c']]);
+  if ($('tab-set').classList.contains('act')) renderMapValues();
+}
+function spark(id, series){
+  const cv = $(id), W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!W) return; cv.width = W*dpr; cv.height = H*dpr; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0,0,W,H);
+  const all = series.flatMap(s => s[0]); if (all.length < 2) return;
+  let lo = Math.min(...all), hi = Math.max(...all); if (hi - lo < 1) { hi += 0.5; lo -= 0.5; }
+  g.fillStyle = '#8b949e'; g.font = '11px sans-serif'; g.fillText(fmt(hi,1), 2, 11); g.fillText(fmt(lo,1), 2, H-3);
+  for (const [a, col] of series) {
+    if (a.length < 2) continue; g.strokeStyle = col; g.lineWidth = 2; g.beginPath();
+    const n = Math.max(...series.map(q => q[0].length)) - 1;
+    a.forEach((y, i) => { const x = 36 + i/Math.max(n,1)*(W-40), yy = H-4 - (y-lo)/(hi-lo)*(H-10); i ? g.lineTo(x,yy) : g.moveTo(x,yy); });
+    g.stroke();
+  }
+}
+function renderLog(){
+  const L = regen.log;
+  $('logTable').tBodies[0].innerHTML = L.map(e => `<tr><td>${esc(fmtTime(e.start))}</td><td class="n">${esc(fmtDur(e.dur))}</td><td class="n">${e.interval!=null?esc(fmt(e.interval,1))+' km':'–'}</td><td class="n">${esc(fmt(e.sootCalc0,1))}/${esc(fmt(e.sootMeas0,1))} → ${esc(fmt(e.sootCalc1,1))}/${esc(fmt(e.sootMeas1,1))}</td><td class="n">${esc(fmt(e.maxT,0))}</td><td><span class="pill ${/^befejezett/.test(e.status)?'g':'r'}">${esc(e.status)}</span></td></tr>`).join('') || '<tr><td colspan="6" class="note">Üres.</td></tr>';
+  const done = L.filter(e => /^befejezett/.test(e.status) && e.interval != null && e.interval > 0.5);
+  const last = done.slice(0, 10), avg = last.length ? last.reduce((s,e) => s + e.interval, 0)/last.length : null;
+  const durs = L.filter(e => e.dur).slice(0, 10), avgDur = durs.length ? durs.reduce((s,e) => s + e.dur, 0)/durs.length : null;
+  const broken = L.slice(0, 10).filter(e => /megszakadt/.test(e.status)).length;
+  $('summary').innerHTML = L.length ? `Átlagos intervallum (utolsó ${last.length} befejezett): <b>${esc(fmt(avg,0))} km</b><br>Átlagos időtartam: <b>${esc(fmtDur(avgDur))}</b><br>Megszakadt az utolsó 10-ből: <b>${broken}</b><br><span class="note">Egészséges EA288-nál jellemzően több száz km a regenerálások között.</span>` : 'Még nincs rögzített regenerálás.';
+}
+async function renderSampleInfo(){ $('sampleInfo').textContent = `Tárolt minták: ${await idb.count()} (5 másodpercenként egy).`; }
+
+/* ---------- DID-hozzárendelés táblázat ---------- */
+function renderMap(){
+  $('mapTable').tBodies[0].innerHTML = Object.entries(SIGNALS).map(([k, s]) => {
+    const m = mapping[k] || {};
+    return `<tr data-k="${k}"><td>${esc(s.label)}${m.auto?' <span class="pill g">auto</span>':''}</td>
+      <td><input class="m-did" value="${esc(m.did||'')}" maxlength="4" style="width:70px"></td>
+      <td><select class="m-dec">${Object.keys(DECODERS).map(d => `<option${d===(m.dec||'u16')?' selected':''}>${d}</option>`).join('')}</select></td>
+      <td><input class="m-f" value="${esc(m.factor ?? 1)}" inputmode="decimal" style="width:80px"></td>
+      <td><input class="m-o" value="${esc(m.offset ?? 0)}" inputmode="decimal" style="width:60px"></td>
+      <td class="m-raw"></td><td class="m-val n"></td></tr>`;
+  }).join('');
+  renderMapValues();
+}
+function renderMapValues(){
+  for (const tr of $('mapTable').tBodies[0].rows) { const k = tr.dataset.k; tr.querySelector('.m-raw').textContent = raws[k] ?? ''; tr.querySelector('.m-val').textContent = values[k] != null ? fmt(values[k], 2) + ' ' + SIGNALS[k].unit : ''; }
+}
+$('btnSaveMap').onclick = () => {
+  for (const tr of $('mapTable').tBodies[0].rows) {
+    const k = tr.dataset.k, did = tr.querySelector('.m-did').value.trim().toUpperCase();
+    const old = mapping[k] || {};
+    if (!/^[0-9A-F]{4}$/.test(did)) { delete mapping[k]; delete values[k]; continue; }
+    const n = {did, dec:tr.querySelector('.m-dec').value, factor:parseFloat(tr.querySelector('.m-f').value.replace(',','.')) || 1, offset:parseFloat(tr.querySelector('.m-o').value.replace(',','.')) || 0};
+    n.auto = old.auto && old.did === n.did && old.dec === n.dec && old.factor === n.factor && old.offset === n.offset;
+    mapping[k] = n;
+  }
+  store.set('mapping', mapping); renderMap(); setStatus('Hozzárendelés elmentve.');
+};
+$('btnReprobe').onclick = async () => { if (!connected) return setStatus('Előbb csatlakozz.'); const was = await stopPolling(); await probe(true); if (was) startPolling(); };
+$('btnResetMap').onclick = () => { mapping = {}; store.set('mapping', mapping); renderMap(); setStatus('Alapértelmezés visszaállítva – csatlakozáskor újra próbálja.'); };
+
+/* ---------- DID-kereső ---------- */
+let scanning = false;
+function interpretations(b){
+  const out = [];
+  const add = (n, v, d) => { if (Number.isFinite(v)) out.push([n, v, d]); };
+  if (b.length >= 2) { add('u16', DECODERS.u16(b), 0); add('u16/10', DECODERS.u16(b)/10, 1); add('u16/100', DECODERS.u16(b)/100, 2); add('s16', DECODERS.s16(b), 0); add('s16/10', DECODERS.s16(b)/10, 1); add('s16/100', DECODERS.s16(b)/100, 2); add('°C (k10)', DECODERS.k10(b), 1); }
+  if (b.length === 1) { add('u8', b[0], 0); add('u8−40', b[0]-40, 0); add('s8', DECODERS.s8(b), 0); }
+  if (b.length >= 4) { add('u32', DECODERS.u32(b), 0); add('u32/1000', DECODERS.u32(b)/1000, 3); }
+  return out;
+}
+$('btnScan').onclick = async () => {
+  if (!connected) return setStatus('Előbb csatlakozz.');
+  const a = parseInt($('scFrom').value, 16), z = parseInt($('scTo').value, 16);
+  if (!(a >= 0 && z >= a && z - a <= 0x400)) return setStatus('Érvénytelen tartomány (max. 1024 DID egyszerre).');
+  const target = parseFloat($('scTarget').value.replace(',','.')), tol = parseFloat($('scTol').value.replace(',','.')) || 0;
+  const was = await stopPolling();
+  scanning = true; const tb = $('scanTable').tBodies[0]; tb.innerHTML = ''; let hits = 0, ok = 0;
+  for (let d = a; d <= z && scanning && connected; d++) {
+    const did = d.toString(16).toUpperCase().padStart(4,'0');
+    $('scanInfo').textContent = `Lekérdezés: ${did} (${d-a+1}/${z-a+1}) · válaszolt: ${ok} · találat: ${hits}`;
+    const r = await readDid(did);
+    if (!r.bytes) continue; ok++;
+    const ints = interpretations(r.bytes);
+    const match = Number.isFinite(target) && ints.some(([, v]) => Math.abs(v - target) <= tol);
+    if (match) hits++;
+    const tr = document.createElement('tr'); if (match) tr.className = 'hit';
+    tr.innerHTML = `<td>${did}</td><td>${esc(r.raw)}</td><td>${ints.map(([n, v, dd]) => `${esc(n)}: <b>${esc(fmt(v, dd))}</b>`).join(' · ')}</td>`;
+    match ? tb.prepend(tr) : tb.append(tr);
+  }
+  scanning = false; $('scanInfo').textContent += ' · kész.';
+  if (was) startPolling();
+};
+$('btnScanStop').onclick = () => { scanning = false; };
+
+/* ---------- Konzol ---------- */
+$('btnCon').onclick = async () => {
+  const c = $('conCmd').value.trim(); if (!c || !connected) return;
+  const was = await stopPolling();
+  const r = await elm.cmd(c, 4000); conLog(c + ' → ' + r.replace(/\s+/g,' '));
+  if (was) startPolling();
+};
+
+/* ---------- CSV export ---------- */
+function toCsv(rows, cols){ const q = v => v==null ? '' : (typeof v === 'number' ? String(Math.round(v*1000)/1000).replace('.', ',') : '"' + String(v).replace(/"/g,'""') + '"'); return '﻿' + cols.join(';') + '\n' + rows.map(r => cols.map(c => q(r[c])).join(';')).join('\n'); }
+async function deliver(name, text){
+  const file = new File([text], name, {type:'text/csv'});
+  try { if (navigator.canShare && navigator.canShare({files:[file]})) { await navigator.share({files:[file], title:name}); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  try { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); } catch {}
+  try { await navigator.clipboard.writeText(text); setStatus(name + ' – vágólapra is másolva.'); } catch {}
+}
+const stamp = () => new Date().toISOString().slice(0,16).replace(/[:T]/g,'-');
+$('btnCsvRegen').onclick = () => {
+  const rows = regen.log.map(e => ({kezdes:new Date(e.start).toLocaleString('hu-HU'), vege:e.end?new Date(e.end).toLocaleString('hu-HU'):'', idotartam_s:e.dur!=null?Math.round(e.dur):null, intervallum_km:e.interval, korom_szam_elotte:e.sootCalc0, korom_mert_elotte:e.sootMeas0, korom_szam_utana:e.sootCalc1, korom_mert_utana:e.sootMeas1, max_hom_C:e.maxT, km_ora:e.odo0, allapot:e.status}));
+  deliver(`regeneralasok-${stamp()}.csv`, toCsv(rows, ['kezdes','vege','idotartam_s','intervallum_km','korom_szam_elotte','korom_mert_elotte','korom_szam_utana','korom_mert_utana','max_hom_C','km_ora','allapot']));
+};
+$('btnCsvSamples').onclick = async () => {
+  const s = (await idb.all()).sort((a,b) => a.ts - b.ts).map(r => ({ido:new Date(r.ts).toLocaleString('hu-HU'), regen:r.active, ...r}));
+  deliver(`mintak-${stamp()}.csv`, toCsv(s, ['ido','regen',...SAMPLE_KEYS]));
+};
+$('btnClear').onclick = async () => {
+  const b = $('btnClear');
+  if (b.dataset.confirm !== '1') { b.dataset.confirm = '1'; b.textContent = 'Biztosan? Koppints újra a törléshez'; setTimeout(() => { b.dataset.confirm = ''; b.textContent = 'Napló törlése'; }, 4000); return; }
+  regen.log = []; regen.save(); await idb.clear(); renderSampleInfo(); b.dataset.confirm = ''; b.textContent = 'Napló törlése';
+};
+
+/* ---------- Fülek, beállítások ---------- */
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('act', x === b));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('act', s.id === 'tab-' + b.dataset.tab));
+  if (b.dataset.tab === 'log') renderSampleInfo();
+  if (b.dataset.tab === 'set') renderMapValues();
+};
+for (const id of ['optBeep','optSpeech','optWake','optExt']) { const el = $(id); el.checked = store.get(id, el.checked); el.onchange = () => store.set(id, el.checked); }
+
+idb.open().then(renderSampleInfo);
+renderMap(); renderLog();
+if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
+window.__dpf = {parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping};
+}
+</script>
+</body>
+</html>
