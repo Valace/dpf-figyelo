@@ -162,7 +162,9 @@ const DECODERS = {
   u32:b=>b.length<4?NaN:((b[0]<<24)>>>0)+((b[1]<<16)|(b[2]<<8)|b[3]),
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
-const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2', 0xfff0, 0xffe0, 0x18f0, '0000ffe0-0000-1000-8000-00805f9b34fb'];
+const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
+const VERSION = 'v2';
+const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Segédek ---------- */
 const $ = id => document.getElementById(id);
@@ -210,11 +212,12 @@ class Elm {
   constructor(){ this.dev=null; this.tx=null; this.rx=null; this.buf=''; this.waiter=null; this.queue=Promise.resolve(); this.enc=new TextEncoder(); this.dec=new TextDecoder(); }
   async connect(device){
     this.dev = device;
-    const server = await device.gatt.connect();
+    const server = await device.gatt.connect(); conLog('GATT kapcsolódva');
     let tx=null, rx=null;
     for (const s of SVC) {
       let svc; try { svc = await server.getPrimaryService(s); } catch { continue; }
-      let chars; try { chars = await svc.getCharacteristics(); } catch { continue; }
+      let chars; try { chars = await svc.getCharacteristics(); } catch (e) { conLog('karakterisztika hiba: ' + errStr(e)); continue; }
+      conLog('szolgáltatás: ' + s + ' (' + chars.length + ' karakterisztika)');
       for (const c of chars) {
         if (!rx && (c.properties.notify || c.properties.indicate)) rx = c;
         if (!tx && (c.properties.write || c.properties.writeWithoutResponse)) tx = c;
@@ -229,7 +232,8 @@ class Elm {
     await rx.startNotifications();
   }
   onData(dv){
-    this.buf += this.dec.decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
+    const u8 = dv instanceof DataView ? new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength) : (dv && dv.buffer ? new Uint8Array(dv.buffer) : new Uint8Array(dv));
+    this.buf += this.dec.decode(u8);
     if (this.buf.includes('>') && this.waiter) { const r = this.buf; this.buf=''; const w=this.waiter; this.waiter=null; w(r); }
   }
   cmd(c, timeout=2500){
@@ -312,16 +316,20 @@ async function enterExt(){ const r = parseHex(await elm.cmd('1003')); extSession
 async function connect(){
   if (!navigator.bluetooth) { setStatus('Ez a böngésző nem tud Bluetooth-t. iPhone-on a Bluefy böngészőt használd.'); return; }
   unlockAudio();
+  let step = 'eszköz kiválasztása';
   try {
-    setStatus('Adapter kiválasztása… (IOS-Vlink)');
+    setStatus('Adapter kiválasztása… (IOS-Vlink)'); conLog(VERSION + ' · requestDevice');
     const device = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:SVC});
+    conLog('kiválasztva: ' + (device.name || '?'));
     device.addEventListener('gattserverdisconnected', onDisconnect);
+    step = 'Bluetooth-kapcsolat (GATT)'; setStatus('Kapcsolódás: ' + (device.name || 'adapter') + '…');
     await elm.connect(device);
+    step = 'ELM327 inicializálás';
     await initElm();
     connected = true; $('dot').classList.add('on'); $('btnConnect').textContent = 'Bontás';
     await probe(false);
     wake(); startPolling();
-  } catch (e) { setStatus('Hiba: ' + e.message); conLog('HIBA: ' + e.message); }
+  } catch (e) { const m = errStr(e); setStatus('Hiba (' + step + '): ' + m); conLog('HIBA (' + step + '): ' + m); }
 }
 async function initElm(){
   setStatus('ELM327 inicializálása…');
@@ -590,6 +598,7 @@ for (const id of ['optBeep','optSpeech','optWake','optExt']) { const el = $(id);
 idb.open().then(renderSampleInfo);
 renderMap(); renderLog();
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
+else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
 window.__dpf = {parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping};
 }
 </script>
