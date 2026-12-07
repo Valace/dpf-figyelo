@@ -78,6 +78,7 @@ label.chk input{width:22px;min-height:22px}
     <div class="card"><h3>Fordulat / sebesség</h3><div class="big" id="v-rpm">–<small>1/min</small></div><div class="sub" id="v-speed">– km/h</div></div>
     <div class="card"><h3>Hűtőfolyadék / olaj</h3><div class="big" id="v-coolant">–<small>°C</small></div><div class="sub" id="v-oil">olaj: –</div></div>
     <div class="card wide"><h3>Regenerálás</h3><div id="v-regen" class="sub">–</div></div>
+    <div class="card wide"><h3>Motor – szabványos OBD adatok</h3><div class="scroll"><table id="stdTable"><tbody><tr><td class="note">Csatlakozás után jelenik meg.</td></tr></tbody></table></div></div>
   </div>
 </section>
 
@@ -88,6 +89,10 @@ label.chk input{width:22px;min-height:22px}
   </div>
   <h2>Regenerálások</h2>
   <div class="scroll"><table id="logTable"><thead><tr><th>Kezdés</th><th>Időtartam</th><th>Intervallum</th><th>Korom előtte → után (sz./m.)</th><th>Max °C</th><th>Állapot</th></tr></thead><tbody></tbody></table></div>
+  <h2>Diagnosztika</h2>
+  <div class="row"><button id="btnDtc">Hibakódok olvasása</button><button id="btnExport" class="pri">Teljes export elemzéshez</button></div>
+  <p class="note">A teljes export egy JSON fájl: adapter- és autóadatok, minden támogatott OBD-érték friss kiolvasása, hibakódok (OBD és VAG), regenerálási napló, összes mérési minta, DID-keresés eredménye és konzolnapló. Ezt küldd el elemzésre. Kapcsolat nélkül is működik (akkor csak a tárolt adatokkal).</p>
+  <div id="dtcOut" class="note"></div>
   <h2>Export</h2>
   <div class="row">
     <button id="btnCsvRegen">Regenerálások CSV</button>
@@ -163,7 +168,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v2';
+const VERSION = 'v3';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Segédek ---------- */
@@ -328,6 +333,7 @@ async function connect(){
     await initElm();
     connected = true; $('dot').classList.add('on'); $('btnConnect').textContent = 'Bontás';
     await probe(false);
+    await discoverPids();
     wake(); startPolling();
   } catch (e) { const m = errStr(e); setStatus('Hiba (' + step + '): ' + m); conLog('HIBA (' + step + '): ' + m); }
 }
@@ -372,7 +378,8 @@ async function pollLoop(){
       }
       const rpm = await readPid('0C'); if (rpm) values.rpm = ((rpm[0]<<8)|rpm[1])/4;
       const spd = await readPid('0D'); if (spd) values.speed = spd[0];
-      if (cycle % 5 === 0) { const c = await readPid('05'); if (c) values.coolant = c[0]-40; }
+      const dl = diagList(); for (let j = 0; j < Math.min(4, dl.length); j++) { await readStd(dl[diagIdx % dl.length]); diagIdx++; }
+      if (!dl.length && cycle % 5 === 0) { const c = await readPid('05'); if (c) values.coolant = c[0]-40; }
       cycle++;
       regen.update(values);
       render();
@@ -381,14 +388,104 @@ async function pollLoop(){
     const dt = Date.now() - t0; if (dt < 1000) await sleep(1000 - dt);
   }
 }
+/* ---------- Szabványos OBD-II (SAE J1979) PID-ek ----------
+   Minden függvény {kulcs: érték} objektumot ad. A támogatottságot az autó maga jelzi (0100, 0120, ... bitmaszk). */
+const u16 = (b,i) => (b[i]<<8)|b[i+1], s16 = (b,i) => (u16(b,i)<<16)>>16, bit = (x,n) => (x>>n)&1;
+const STD = {
+  '04':{n:'Motorterhelés',u:'%',f:b=>({load:b[0]/2.55})},
+  '05':{n:'Hűtőfolyadék',u:'°C',f:b=>({coolant:b[0]-40})},
+  '0B':{n:'Szívócső abszolút nyomás',u:'kPa',f:b=>({map:b[0]})},
+  '0F':{n:'Beszívott levegő hőm.',u:'°C',f:b=>({iat:b[0]-40})},
+  '10':{n:'Légtömegmérő (MAF)',u:'g/s',f:b=>({maf:u16(b,0)/100})},
+  '11':{n:'Fojtószelep',u:'%',f:b=>({throttle:b[0]/2.55})},
+  '1F':{n:'Futásidő indítás óta',u:'s',f:b=>({runtime:u16(b,0)})},
+  '21':{n:'Km hibalámpával',u:'km',f:b=>({distMil:u16(b,0)})},
+  '23':{n:'Common-rail nyomás',u:'bar',f:b=>({rail:u16(b,0)*10/100})},
+  '2C':{n:'EGR parancs',u:'%',f:b=>({egrCmd:b[0]/2.55})},
+  '2D':{n:'EGR hiba',u:'%',f:b=>({egrErr:b[0]*100/128-100})},
+  '31':{n:'Km hibakódtörlés óta',u:'km',f:b=>({distClr:u16(b,0)})},
+  '33':{n:'Légköri nyomás',u:'kPa',f:b=>({baro:b[0]})},
+  '42':{n:'Vezérlő tápfeszültség',u:'V',f:b=>({volt:u16(b,0)/1000})},
+  '46':{n:'Külső hőmérséklet',u:'°C',f:b=>({amb:b[0]-40})},
+  '49':{n:'Gázpedál D',u:'%',f:b=>({pedal:b[0]/2.55})},
+  '5C':{n:'Olajhőmérséklet (OBD)',u:'°C',f:b=>({oilStd:b[0]-40})},
+  '5E':{n:'Üzemanyag-fogyasztás',u:'l/h',f:b=>({fuelRate:u16(b,0)/20})},
+  '62':{n:'Tényleges nyomaték',u:'%',f:b=>({torque:b[0]-125})},
+  '69':{n:'EGR parancs/tényleges/hiba',u:'%',f:b=>{const o={}; if(bit(b[0],0)) o.egrCmdA=b[1]/2.55; if(bit(b[0],1)) o.egrActA=b[2]/2.55; if(bit(b[0],2)) o.egrErrA=(b[3]-128)*100/128; return o;}},
+  '6B':{n:'EGR hőmérséklet',u:'°C',f:b=>{const o={}; if(bit(b[0],0)) o.egrTempA=b[1]-40; if(bit(b[0],1)) o.egrTempA2=b[2]-40; return o;}},
+  '70':{n:'Töltőnyomás parancs/tényleges',u:'kPa',f:b=>{const o={}; if(bit(b[0],0)) o.boostCmd=u16(b,1)*0.03125; if(bit(b[0],1)) o.boostAct=u16(b,3)*0.03125; return o;}},
+  '73':{n:'Kipufogó-nyomás',u:'kPa',f:b=>{const o={}; if(bit(b[0],0)) o.exhP=u16(b,1)*0.01; return o;}},
+  '78':{n:'Kipufogógáz-hőm. (1. ág)',u:'°C',f:b=>{const o={}; for(let i=0;i<4;i++) if(bit(b[0],i)&&b.length>=3+i*2) o['egt'+(i+1)]=u16(b,1+i*2)/10-40; return o;}},
+  '7A':{n:'DPF nyomás (OBD)',u:'hPa',f:b=>{const o={}; if(bit(b[0],0)) o.dpfDp=s16(b,1)*0.1; if(bit(b[0],1)) o.dpfInP=u16(b,3)*0.1; if(bit(b[0],2)) o.dpfOutP=u16(b,5)*0.1; return o;}},
+  '7C':{n:'DPF hőmérséklet (OBD)',u:'°C',f:b=>{const o={}; if(bit(b[0],0)) o.dpfInT=u16(b,1)/10-40; if(bit(b[0],1)) o.dpfOutT=u16(b,3)/10-40; return o;}},
+  '83':{n:'NOx szenzor',u:'ppm',f:b=>{const o={}; if(bit(b[0],0)) o.nox1=u16(b,1); if(bit(b[0],1)) o.nox2=u16(b,3); return o;}},
+  '8B':{n:'Utókezelés (DPF regen. állapot)',u:'',f:b=>{const o={}; if(b.length>=2){ o.stdRegenActive=bit(b[1],0); o.stdRegenType=bit(b[1],1);} if(b.length>=3) o.stdRegenTrigger=b[2]/2.55; if(b.length>=5) o.stdAvgRegenTime=u16(b,3); if(b.length>=7) o.stdAvgRegenDist=u16(b,5); return o;}},
+  'A6':{n:'Km-óra (OBD)',u:'km',f:b=>({odoStd:((b[0]*16777216)+(b[1]<<16)+(b[2]<<8)+b[3])/10})}
+};
+const STD_LABELS = {load:['Motorterhelés','%',0],coolant:['Hűtőfolyadék','°C',0],map:['Szívócső-nyomás (abs.)','kPa',0],iat:['Beszívott levegő','°C',0],maf:['Légtömeg (MAF)','g/s',1],throttle:['Fojtószelep','%',0],runtime:['Futásidő','s',0],distMil:['Km hibalámpával','km',0],rail:['Rail-nyomás','bar',0],egrCmd:['EGR parancs','%',0],egrErr:['EGR hiba','%',0],distClr:['Km hibatörlés óta','km',0],baro:['Légköri nyomás','kPa',0],volt:['Tápfeszültség','V',2],amb:['Külső hőm.','°C',0],pedal:['Gázpedál','%',0],oilStd:['Olajhőm. (OBD)','°C',0],fuelRate:['Fogyasztás','l/h',1],torque:['Nyomaték','%',0],egrCmdA:['EGR A parancs','%',0],egrActA:['EGR A tényleges','%',0],egrErrA:['EGR A hiba','%',0],egrTempA:['EGR hőm.','°C',0],egrTempA2:['EGR hőm. 2','°C',0],boostCmd:['Töltőnyomás parancs','kPa',0],boostAct:['Töltőnyomás tényleges','kPa',0],exhP:['Kipufogó-nyomás','kPa',1],egt1:['Kipufogógáz-hőm. 1','°C',0],egt2:['Kipufogógáz-hőm. 2','°C',0],egt3:['Kipufogógáz-hőm. 3','°C',0],egt4:['Kipufogógáz-hőm. 4','°C',0],dpfDp:['DPF nyomáskül. (OBD)','hPa',1],dpfInP:['DPF bemeneti nyomás','hPa',0],dpfOutP:['DPF kimeneti nyomás','hPa',0],dpfInT:['DPF bemenet hőm. (OBD)','°C',0],dpfOutT:['DPF kimenet hőm. (OBD)','°C',0],nox1:['NOx 1','ppm',0],nox2:['NOx 2','ppm',0],stdRegenActive:['Regen aktív (OBD)','',0],stdRegenType:['Regen típusa (1=aktív)','',0],stdRegenTrigger:['Regen trigger','%',0],stdAvgRegenTime:['Átl. idő regenek között (OBD, nyers)','',0],stdAvgRegenDist:['Átl. táv regenek között (OBD, ellenőrizendő)','km',0],odoStd:['Km-óra (OBD)','km',0]};
+let supported = [], stdRaw = {}, stdKeys = new Set();
+async function discoverPids(){
+  supported = [];
+  for (let base = 0; base <= 0xA0; base += 0x20) {
+    const pid = base.toString(16).toUpperCase().padStart(2,'0');
+    const b = await readPid(pid);
+    if (!b || b.length < 4) break;
+    for (let i = 0; i < 32; i++) if ((b[i>>3] >> (7 - (i & 7))) & 1) supported.push((base + i + 1).toString(16).toUpperCase().padStart(2,'0'));
+    if (!((b[3]) & 1)) break;
+  }
+  conLog('Támogatott OBD PID-ek: ' + supported.join(' '));
+}
+async function readStd(pid){
+  const b = await readPid(pid);
+  if (!b) { stdRaw[pid] = 'nincs válasz'; return; }
+  stdRaw[pid] = b.map(x => x.toString(16).toUpperCase().padStart(2,'0')).join('');
+  try { const o = STD[pid].f(b); for (const [k, v] of Object.entries(o)) if (Number.isFinite(v)) { values[k] = v; stdKeys.add(k); } } catch {}
+}
+const diagList = () => supported.filter(p => STD[p] && p !== '0C' && p !== '0D');
+let diagIdx = 0;
+
+/* ---------- Hibakódok ---------- */
+function dtcName(hi, lo){ return 'PCBU'[hi >> 6] + ((hi >> 4) & 3).toString(16) + (hi & 15).toString(16).toUpperCase() + lo.toString(16).toUpperCase().padStart(2,'0'); }
+async function readObdDtcs(mode){
+  const raw = await elm.cmd(mode, 4000), hex = parseHex(raw), resp = (parseInt(mode,16) + 0x40).toString(16).toUpperCase();
+  if (/NO ?DATA/i.test(raw)) return {codes:[], raw:hex};
+  const i = hex.indexOf(resp); if (i < 0) return {err:raw.replace(/\s+/g,' '), raw:hex};
+  const b = hexToBytes(hex.slice(i + 2)); const n = b[0]; const codes = [];
+  for (let k = 1; k + 1 < b.length && codes.length < n; k += 2) if (b[k] || b[k+1]) codes.push(dtcName(b[k], b[k+1]));
+  return {codes, raw:hex};
+}
+async function readUdsDtcs(){
+  const raw = await elm.cmd('1902FF', 5000), hex = parseHex(raw);
+  const i = hex.indexOf('5902'); if (i < 0) return {err:raw.replace(/\s+/g,' ').slice(0,80), raw:hex};
+  const b = hexToBytes(hex.slice(i + 6)); const codes = [];
+  for (let k = 0; k + 3 < b.length; k += 4) {
+    const st = b[k+3];
+    codes.push({code:dtcName(b[k], b[k+1]), ftb:b[k+2].toString(16).toUpperCase().padStart(2,'0'), status:st.toString(16).toUpperCase().padStart(2,'0'), aktiv:!!(st & 1), megerositett:!!(st & 8), fuggo:!!(st & 4), lampa:!!(st & 0x80)});
+  }
+  return {codes, raw:hex};
+}
+let lastDtc = null;
+async function readAllDtcs(){
+  const r = {ido:new Date().toISOString()};
+  const mil = await readPid('01'); if (mil) r.hibalampa = !!(mil[0] & 0x80), r.obdKodSzam = mil[0] & 0x7F;
+  r.tarolt = await readObdDtcs('03'); r.fuggo = await readObdDtcs('07'); r.allando = await readObdDtcs('0A');
+  r.vag = await readUdsDtcs();
+  lastDtc = r; return r;
+}
+function renderDtc(r){
+  const list = x => x.err ? 'hiba: ' + esc(x.err) : (x.codes.length ? x.codes.map(c => typeof c === 'string' ? esc(c) : `${esc(c.code)}-${esc(c.ftb)} (${c.aktiv?'aktív':'nem aktív'}${c.megerositett?', megerősített':''}${c.lampa?', lámpa':''})`).join(', ') : 'nincs');
+  $('dtcOut').innerHTML = `<b>Hibalámpa:</b> ${r.hibalampa == null ? '–' : (r.hibalampa ? 'ég' : 'nem ég')}<br><b>Tárolt (OBD 03):</b> ${list(r.tarolt)}<br><b>Függő (07):</b> ${list(r.fuggo)}<br><b>Állandó (0A):</b> ${list(r.allando)}<br><b>VAG motorvezérlő (UDS 19):</b> ${list(r.vag)}`;
+}
+
 const SAMPLE_KEYS = ['odo','rpm','speed','coolant','oilTemp','sootCalc','sootMeas','ash','distRegen','timeRegen','regenDur','tBefore','tAfter','tSurface','dp','fuelRegen'];
-const pick = v => Object.fromEntries(SAMPLE_KEYS.map(k => [k, v[k] ?? null]));
+const pick = v => Object.fromEntries(SAMPLE_KEYS.concat([...stdKeys].filter(k => !SAMPLE_KEYS.includes(k))).map(k => [k, v[k] ?? null]));
 
 /* ---------- Regenerálás-felismerés és napló ---------- */
 const regen = {
   active:false, cur:null, log:store.get('log', []), lastDist:null, lastSeenDist:null, pendingEnd:null,
   isActive(v){
     if (mapping.regenDur && v.regenDur != null) return v.regenDur > 0;
+    if (v.stdRegenActive != null) return v.stdRegenActive === 1;
     if (v.tBefore != null) return v.tBefore >= 520 && (v.rpm ?? 1) > 0;   // tartalék heurisztika
     return false;
   },
@@ -455,17 +552,23 @@ function render(){
   $('v-ratio').textContent = 'mért/számított: ' + (v.sootCalc > 0.5 && v.sootMeas != null ? fmt(v.sootMeas / v.sootCalc, 2) : '–');
   setVal('v-distRegen', v.distRegen, 1, 'km'); $('v-timeRegen').textContent = 'idő: ' + (v.timeRegen != null ? fmt(v.timeRegen, 0) + ' perc' : '–');
   setVal('v-ash', v.ash, 2, 'g'); $('v-odo').textContent = 'km-óra: ' + (v.odo != null ? fmt(v.odo, 0) + ' km' : '–');
-  setVal('v-tBefore', v.tBefore, 0, '°C'); $('v-tAfter').textContent = 'után: ' + (v.tAfter != null ? fmt(v.tAfter, 0) + ' °C' : '–');
-  setVal('v-dp', v.dp, 0, 'hPa'); $('v-tSurface').textContent = 'felület: ' + (v.tSurface != null ? fmt(v.tSurface, 0) + ' °C' : '–');
+  const tB = v.tBefore ?? v.dpfInT, tA = v.tAfter ?? v.dpfOutT, dp = v.dp ?? v.dpfDp;
+  setVal('v-tBefore', tB, 0, '°C'); $('v-tAfter').textContent = 'után: ' + (tA != null ? fmt(tA, 0) + ' °C' : '–');
+  setVal('v-dp', dp, dp != null && Math.abs(dp) < 100 ? 1 : 0, 'hPa');
+  renderStd(); $('v-tSurface').textContent = 'felület: ' + (v.tSurface != null ? fmt(v.tSurface, 0) + ' °C' : '–');
   setVal('v-rpm', v.rpm, 0, '1/min'); $('v-speed').textContent = (v.speed ?? '–') + ' km/h';
   setVal('v-coolant', v.coolant, 0, '°C'); $('v-oil').textContent = 'olaj: ' + (v.oilTemp != null ? fmt(v.oilTemp, 0) + ' °C' : '–');
   const c = regen.cur;
   $('v-regen').textContent = c ? `Fut: ${fmtDur(c.dur)} · indulás ${fmt(c.sootCalc0,1)} g kormon · előző óta ${fmt(c.interval,1)} km` :
     (regen.log[0] ? `Utolsó: ${fmtTime(regen.log[0].start)}, ${fmtDur(regen.log[0].dur)}, ${regen.log[0].status}` : 'Még nincs rögzített regenerálás.');
-  push('sootCalc', v.sootCalc); push('sootMeas', v.sootMeas); push('tBefore', v.tBefore);
+  push('sootCalc', v.sootCalc); push('sootMeas', v.sootMeas); push('tBefore', tB);
   spark('sp-soot', [[hist.sootCalc,'#3b9cff'],[hist.sootMeas,'#3fd06b']]);
   spark('sp-temp', [[hist.tBefore,'#ff9a3c']]);
   if ($('tab-set').classList.contains('act')) renderMapValues();
+}
+function renderStd(){
+  const ks = [...stdKeys]; if (!ks.length) return;
+  $('stdTable').tBodies[0].innerHTML = ks.map(k => { const [n, u, d] = STD_LABELS[k] || [k, '', 1]; return `<tr><td>${esc(n)}</td><td class="n">${esc(fmt(values[k], d))} ${esc(u)}</td></tr>`; }).join('');
 }
 function spark(id, series){
   const cv = $(id), W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
@@ -565,8 +668,8 @@ $('btnCon').onclick = async () => {
 
 /* ---------- CSV export ---------- */
 function toCsv(rows, cols){ const q = v => v==null ? '' : (typeof v === 'number' ? String(Math.round(v*1000)/1000).replace('.', ',') : '"' + String(v).replace(/"/g,'""') + '"'); return '﻿' + cols.join(';') + '\n' + rows.map(r => cols.map(c => q(r[c])).join(';')).join('\n'); }
-async function deliver(name, text){
-  const file = new File([text], name, {type:'text/csv'});
+async function deliver(name, text, type='text/csv'){
+  const file = new File([text], name, {type});
   try { if (navigator.canShare && navigator.canShare({files:[file]})) { await navigator.share({files:[file], title:name}); return; } } catch (e) { if (e.name === 'AbortError') return; }
   try { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); } catch {}
   try { await navigator.clipboard.writeText(text); setStatus(name + ' – vágólapra is másolva.'); } catch {}
@@ -578,7 +681,51 @@ $('btnCsvRegen').onclick = () => {
 };
 $('btnCsvSamples').onclick = async () => {
   const s = (await idb.all()).sort((a,b) => a.ts - b.ts).map(r => ({ido:new Date(r.ts).toLocaleString('hu-HU'), regen:r.active, ...r}));
-  deliver(`mintak-${stamp()}.csv`, toCsv(s, ['ido','regen',...SAMPLE_KEYS]));
+  const cols = [...new Set(s.flatMap(r => Object.keys(r)))].filter(k => k !== 'ts' && k !== 'active' && k !== 'ido' && k !== 'regen');
+  deliver(`mintak-${stamp()}.csv`, toCsv(s, ['ido','regen',...cols]));
+};
+async function withPause(fn){ const was = await stopPolling(); try { return await fn(); } finally { if (was && connected) startPolling(); } }
+$('btnDtc').onclick = async () => {
+  if (!connected) return setStatus('Előbb csatlakozz.');
+  $('dtcOut').textContent = 'Olvasás…';
+  try { renderDtc(await withPause(readAllDtcs)); } catch (e) { $('dtcOut').textContent = 'Hiba: ' + errStr(e); }
+};
+function summarize(){
+  const L = regen.log, done = L.filter(e => /^befejezett/.test(e.status));
+  const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+  return {regeneralasok:L.length, befejezett:done.length, megszakadt:L.filter(e => /megszakadt/.test(e.status)).length,
+    atlag_intervallum_km:avg(done.map(e => e.interval).filter(x => x > 0.5)), atlag_idotartam_s:avg(L.map(e => e.dur).filter(Boolean))};
+}
+$('btnExport').onclick = async () => {
+  const b = $('btnExport'); b.disabled = true; const old = b.textContent; b.textContent = 'Összegyűjtés…';
+  const out = {app:'DPF Figyelő', verzio:VERSION, keszult:new Date().toISOString(), bongeszo:navigator.userAgent, kapcsolat:connected};
+  try {
+    if (connected) await withPause(async () => {
+      const a = {};
+      for (const c of ['ATI','AT@1','ATRV','ATDP']) a[c] = (await elm.cmd(c, 2000)).replace(/\s+/g,' ');
+      out.adapter = a;
+      const ascii = (h, pre) => { const i = h.indexOf(pre); if (i < 0) return null; return hexToBytes(h.slice(i + pre.length)).filter(c => c > 32 && c < 127).map(c => String.fromCharCode(c)).join(''); };
+      out.vin_obd = parseHex(await elm.cmd('0902', 4000)); out.vin_obd_szoveg = ascii(out.vin_obd, '490201');
+      out.vin_uds = parseHex(await elm.cmd('22F190', 4000)); out.vin_uds_szoveg = ascii(out.vin_uds, '62F190');
+      out.ecu_szam_uds = ascii(parseHex(await elm.cmd('22F187', 4000)), '62F187');
+      out.ecu_sw_uds = ascii(parseHex(await elm.cmd('22F189', 4000)), '62F189');
+      if (!supported.length) await discoverPids();
+      out.tamogatott_pidek = supported;
+      out.obd_pillanatkep = {};
+      for (const p of supported) { if (p === '01' || p === '1C' || p === '13' || p === '1D') continue; const r = await readPid(p); out.obd_pillanatkep[p] = r ? r.map(x => x.toString(16).toUpperCase().padStart(2,'0')).join('') : null; if (r && STD[p]) { try { Object.assign(out.obd_pillanatkep, Object.fromEntries(Object.entries(STD[p].f(r)).map(([k, v]) => [k, v]))); } catch {} } }
+      out.did_pillanatkep = {};
+      for (const [k, m] of Object.entries(mapping)) { const r = await readDid(m.did); out.did_pillanatkep[k] = r.bytes ? {did:m.did, nyers:r.raw, ertek:decode(r.bytes, m.dec, m.factor, m.offset)} : {did:m.did, hiba:r.err}; }
+      out.hibakodok = await readAllDtcs(); renderDtc(out.hibakodok);
+    });
+  } catch (e) { out.gyujtesi_hiba = errStr(e); }
+  out.utolso_ertekek = {...values}; out.nyers_did = {...raws}; out.nyers_obd = {...stdRaw};
+  out.hozzarendeles = mapping; out.hibakodok = out.hibakodok || lastDtc;
+  out.osszegzes = summarize(); out.regeneralasi_naplo = regen.log;
+  out.did_kereses = [...$('scanTable').tBodies[0].rows].map(r => ({did:r.cells[0].textContent, nyers:r.cells[1].textContent, talalat:r.className === 'hit'}));
+  out.konzol = $('conLog').textContent;
+  out.mintak = (await idb.all()).sort((x, y) => x.ts - y.ts);
+  b.textContent = old; b.disabled = false;
+  deliver(`dpf-export-${stamp()}.json`, JSON.stringify(out, null, 1), 'application/json');
 };
 $('btnClear').onclick = async () => {
   const b = $('btnClear');
@@ -599,7 +746,7 @@ idb.open().then(renderSampleInfo);
 renderMap(); renderLog();
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
 else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
-window.__dpf = {parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping};
+window.__dpf = {parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported};
 }
 </script>
 </body>
