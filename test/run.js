@@ -178,11 +178,24 @@ async function fo(browser){
 
   await readOnlyChecks(page);
 
-  // Ismert gyenge pont: a Konzol bármit továbbít. A mock nem hajtja végre, csak rögzíti.
-  await page.fill('#conCmd', '14FFFFFF'); await page.click('#btnCon'); await sleep(800);
-  const leaked = await page.evaluate(() => window.__mock.forbidden.slice());
-  if (leaked.length) warn('ISMERT KOCKÁZAT: a Konzol továbbítja a tiltott parancsot (14FFFFFF = hibatörlés) – engedélyezőlista kell', leaked.join(' '));
-  else check('a Konzol nem enged tiltott parancsot', true);
+  // Konzol-engedélyezőlista: tiltott parancs nem mehet ki, az olvasók igen (szóközökkel is)
+  const BAD = ['14FFFFFF', '04', '0 4', '2EF19000', '2E F1 90 00', '3101FF00', '2F 0B 01 03', '2701', '1002', '1101', '2803', '8502', '3400', '3B00',
+    '02 00 00', '05', '08 01', 'ATPP 0C SV 23', 'ATPP0CON', 'AT@3 ABCDEFGHIJKL', 'ATBRD 45', 'ATMA', 'ATLP', '22F190\r14FFFFFF', '22F190;14', '22F19', '', 'hello'];
+  const GOOD = ['ATZ','ATE0','ATL0','ATS0','ATH0','ATSP6','ATAT1','ATSH7E0','ATCRA7E8','ATI','AT@1','ATRV','ATDP','at rv',
+    '0100','010C','0105','017A','018B','03','07','0A','0902','22208B','22 20 8B','22F190','22F187','1902FF','1003','1001','3E00'];
+  const cc = await page.evaluate(([bad, good]) => ({
+    bad: bad.filter(c => window.__dpf.checkCmd(c).ok),
+    good: good.filter(c => !window.__dpf.checkCmd(c).ok)
+  }), [BAD, GOOD]);
+  check('engedélyezőlista: minden tiltott/írás/rutin/törlés/AT-EEPROM parancsot elutasít', cc.bad.length === 0, cc.bad.join(' | '));
+  check('engedélyezőlista: minden olvasó parancsot átenged (az app saját parancsait is)', cc.good.length === 0, cc.good.join(' | '));
+  for (const c of ['14FFFFFF', '2E F1 90 00', 'ATPP 0C SV 23']) { await page.fill('#conCmd', c); await page.click('#btnCon'); }
+  await sleep(800);
+  const leaked = await page.evaluate(() => window.__mock.forbidden.slice().concat(window.__mock.cmds.filter(c => /^(14|2E|ATPP)/.test(c))));
+  check('Konzol: tiltott parancs (14FFFFFF, 2E…, ATPP…) nem ment ki az adapterre', leaked.length === 0, leaked.join(' '));
+  check('Konzol: a tiltásról érthető üzenet jelenik meg', await page.$eval('#conLog', p => (p.textContent.match(/TILTVA/g) || []).length >= 3));
+  await page.fill('#conCmd', '22 20 8B'); await page.click('#btnCon');
+  check('Konzol: szóközös olvasó parancs normalizálva kimegy (22 20 8B → 22208B)', await until(page, () => /22 20 8B → 62208B/.test(document.getElementById('conLog').textContent), null, 8000));
 
   await page.click('#btnConnect');
   check('bontás: „Kapcsolat bontva.”', await statusIs(page, /Kapcsolat bontva/, 5000), await text(page, '#status'));

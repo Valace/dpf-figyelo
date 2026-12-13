@@ -133,6 +133,7 @@ label.chk input{width:22px;min-height:22px}
 
   <h2>Konzol</h2>
   <div class="row"><input id="conCmd" placeholder="pl. 22208B vagy ATRV" aria-label="Parancs"><button id="btnCon">Küldés</button></div>
+  <p class="note">Csak olvasó parancs küldhető: AT-beállítások, OBD 01/03/07/09/0A, UDS 22 (DID), 19 (hibakódok), 1003, 3E00. Írás, rutin, hibatörlés tiltva.</p>
   <pre id="conLog"></pre>
 </section>
 </main>
@@ -172,8 +173,30 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v5';
+const VERSION = 'v6';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
+
+/* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
+   Engedélyezett: OBD 01/03/07/09/0A, UDS 22 (DID-olvasás), 19 (DTC-olvasás), 1001/1003, 3E00/3E80,
+   valamint az adaptert csak beállító AT-parancsok. Minden más (04, 14, 2E, 31, 2F, 27, 10 02, 11, 28, 85,
+   34–37, 3B, 3D, ATPP, AT@3, ATBRD…) tiltott. A szóközök/sortörések törlődnek, így egy sorba nem rejthető második parancs. */
+const AT_OK = /^AT(Z|WS|D|I|@1|@2|RV|DPN?|[ELSHR][01]|M0|SPA?[0-9A-C]|TPA?[0-9A-C]|AT[0-2]|ST[0-9A-F]{2}|SH([0-9A-F]{3}|[0-9A-F]{6})|CRA([0-9A-F]{3}|[0-9A-F]{8})?|CAF[01]|CFC[01]|AR|AL|NL|DESC)$/;
+const HEX_OK = [
+  /^01([0-9A-F]{2}){1,6}$/,          // aktuális adatok (PID-ek)
+  /^(03|07|0A)$/,                    // tárolt / függő / állandó hibakódok
+  /^09[0-9A-F]{2}$/,                 // jármű-információ (VIN, kalibráció)
+  /^22[0-9A-F]{4}$/,                 // UDS ReadDataByIdentifier (egy DID)
+  /^19[0-9A-F]{2}([0-9A-F]{2}){0,5}$/, // UDS ReadDTCInformation
+  /^(1001|1003|3E00|3E80)$/          // alap/kiterjesztett diagnosztikai munkamenet, életjel
+];
+function checkCmd(raw){
+  const c = String(raw == null ? '' : raw).replace(/\s+/g, '').toUpperCase();
+  if (!c) return {ok:false, cmd:c, why:'üres parancs'};
+  if (/^AT/.test(c)) return AT_OK.test(c) ? {ok:true, cmd:c} : {ok:false, cmd:c, why:'nem engedélyezett AT-parancs'};
+  if (!/^[0-9A-F]+$/.test(c)) return {ok:false, cmd:c, why:'csak hexa karakterek engedélyezettek'};
+  if (c.length % 2) return {ok:false, cmd:c, why:'páratlan számú hexa jegy'};
+  return HEX_OK.some(re => re.test(c)) ? {ok:true, cmd:c} : {ok:false, cmd:c, why:'nem olvasó diagnosztikai parancs'};
+}
 
 /* ---------- Segédek ---------- */
 const $ = id => document.getElementById(id);
@@ -246,6 +269,10 @@ class Elm {
     if (this.buf.includes('>') && this.waiter) { const r = this.buf; this.buf=''; const w=this.waiter; this.waiter=null; w(r); }
   }
   cmd(c, timeout=2500){
+    // Biztonsági kapu: minden kimenő parancs (Konzol, kereső, export, init) csak az olvasó engedélyezőlistán mehet ki
+    const chk = checkCmd(c);
+    if (!chk.ok) { conLog('TILTVA, nem ment ki: ' + String(c).slice(0,40) + ' (' + chk.why + ')'); return Promise.resolve('TILTVA'); }
+    c = chk.cmd;
     const run = async () => {
       this.buf = '';
       const p = new Promise(res => { this.waiter = res; setTimeout(() => { if (this.waiter===res) { this.waiter=null; res('TIMEOUT'); } }, timeout); });
@@ -994,7 +1021,10 @@ $('btnScanStop').onclick = () => { scanning = false; };
 
 /* ---------- Konzol ---------- */
 $('btnCon').onclick = async () => {
-  const c = $('conCmd').value.trim(); if (!c || !connected) return;
+  const c = $('conCmd').value.trim(); if (!c) return;
+  const chk = checkCmd(c);
+  if (!chk.ok) { conLog('TILTVA: ' + c.slice(0,40) + ' – ' + chk.why + '. Csak olvasó parancs küldhető (AT…, 01/03/07/09/0A, 22, 19, 1003, 3E00).'); return; }
+  if (!connected) return;
   const was = await stopPolling();
   const r = await elm.cmd(c, 4000); conLog(c + ' → ' + r.replace(/\s+/g,' '));
   if (was) startPolling();
@@ -1110,7 +1140,7 @@ const bootP = idb.open().then(migrateV5).then(renderSampleInfo).catch(e => conLo
 renderMap(); renderLog();
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
 else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
-window.__dpf = {VERSION, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, engineState};
+window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, engineState};
 }
 </script>
 </body>

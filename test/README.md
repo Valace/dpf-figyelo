@@ -25,7 +25,7 @@ node test/run.js all        # mindkettő (~4 perc)
 
 ## Forgatókönyvek
 
-1. Fő folyamat: csatlakozás, DID-próbálás, élő értékek, regen-felismerés és napló, újraszámolás a mintákból, hibakódok, CSV- és JSON-export, DID-kereső, Konzol, BLE-írási hiba utáni helyreállás, bontás.
+1. Fő folyamat: csatlakozás, DID-próbálás, élő értékek, regen-felismerés és napló, újraszámolás a mintákból, hibakódok, CSV- és JSON-export, DID-kereső, Konzol és parancs-engedélyezőlista (tiltott parancs nem mehet ki), BLE-írási hiba utáni helyreállás, bontás.
 2. Régi (EU5) DID-család: tartalék DID-ek, hőmérséklet-alapú felismerés.
 3. Kapcsolatvesztés regen közben: újracsatlakozás, ugyanaz a regen folytatódik.
 4. Motorleállás regen közben: „megszakadt”.
