@@ -1,0 +1,308 @@
+#!/usr/bin/env node
+/* DPF Figyelő – végponttól végpontig teszt szimulált iOS-Vlink adapterrel (mock.js), Playwright-tal.
+   Használat:  node test/run.js [chromium|webkit|all]      (alapértelmezés: chromium)
+   A WebKit a Bluefy (iOS WKWebView) motorjához áll közelebb.
+   Képernyőképek: test/shot-*.png · letöltött exportok: test/<böngésző>-*.csv|json (a .gitignore kizárja őket). */
+const path = require('path'), fs = require('fs'), http = require('http');
+let pw;
+try { pw = require('playwright'); }
+catch { console.error('Hiányzik a Playwright. Telepítés:\n  npm --prefix test i -D playwright\n  test/node_modules/.bin/playwright install chromium webkit'); process.exit(2); }
+
+const INDEX = path.resolve(__dirname, '../index.html');
+const MOCK = fs.readFileSync(path.join(__dirname, 'mock.js'), 'utf8');
+const OUT = __dirname;
+const SVC = 'e7810a71-73ae-499d-8c15-faa9aef0c3f2';
+const ALLOWED = /^(AT|01|03|07|0A$|0902|0900|22|1902|1003|1001|3E00)/;   // amit az app egyáltalán küldhet (csak olvasás)
+
+let url = '', bname = '', scen = '';
+const results = [];
+function check(name, ok, detail){
+  results.push({b: bname, s: scen, name, ok: !!ok, detail});
+  console.log((ok ? '  ✔ ' : '  ✘ ') + name + (!ok && detail != null ? '\n      → ' + String(detail).slice(0, 400) : ''));
+  return !!ok;
+}
+function warn(name, detail){
+  results.push({b: bname, s: scen, name, warn: true, detail});
+  console.log('  ⚠ ' + name + (detail ? '\n      → ' + String(detail).slice(0, 400) : ''));
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function serve(){
+  return new Promise(res => {
+    const s = http.createServer((req, rsp) => {
+      if (req.url === '/' || req.url.startsWith('/index.html') || req.url.startsWith('/?')) {
+        rsp.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store'}); rsp.end(fs.readFileSync(INDEX));
+      } else { rsp.writeHead(204); rsp.end(); }
+    });
+    s.listen(0, '127.0.0.1', () => res(s));
+  });
+}
+
+async function open(browser, cfg = {}){
+  const ctx = await browser.newContext({viewport: {width: 390, height: 844}, deviceScaleFactor: 2, isMobile: true, hasTouch: true, acceptDownloads: true, locale: 'hu-HU'});
+  await ctx.addInitScript(`window.__mockCfg = ${JSON.stringify(cfg)};`);
+  await ctx.addInitScript(MOCK);
+  // A navigator.share helyett a letöltéses ágat használjuk (a teszt így meg tudja fogni a fájlt)
+  await ctx.addInitScript(() => { for (const k of ['share', 'canShare']) try { Object.defineProperty(navigator, k, {value: undefined, configurable: true}); } catch {} });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  await page.goto(url);
+  await page.evaluate(() => window.__dpf && window.__dpf.bootP);
+  return {ctx, page, errors};
+}
+const text = (page, sel) => page.$eval(sel, e => e.textContent);
+async function until(page, fn, arg, timeout = 10000){
+  try { await page.waitForFunction(fn, arg, {timeout, polling: 200}); return true; } catch { return false; }
+}
+const statusIs = (page, re, timeout) => until(page, src => new RegExp(src).test(document.getElementById('status').textContent), re.source, timeout);
+async function shot(page, name){ await page.screenshot({path: path.join(OUT, `shot-${bname}-${name}.png`), fullPage: true}); }
+async function download(page, sel){
+  const [d] = await Promise.all([page.waitForEvent('download', {timeout: 60000}), page.click(sel)]);
+  const file = path.join(OUT, `${bname}-${d.suggestedFilename()}`);
+  await d.saveAs(file);
+  return {name: d.suggestedFilename(), file, text: fs.readFileSync(file, 'utf8')};
+}
+async function connectOk(page, timeout = 20000){
+  await page.click('#btnConnect');
+  return statusIs(page, /jel elérhető/, timeout);
+}
+const tab = (page, t) => page.click(`nav button[data-tab="${t}"]`);
+const logOf = page => page.evaluate(() => window.__dpf.regen.log.map(e => ({id: e.id, status: e.status, dur: e.dur, interval: e.interval, maxT: e.maxT,
+  sootCalc0: e.sootCalc0, sootCalc1: e.sootCalc1, partial: !!e.partial})));
+async function readOnlyChecks(page){
+  const m = await page.evaluate(() => ({cmds: window.__mock.cmds, forbidden: window.__mock.forbidden}));
+  check('egyetlen tiltott parancs sem ment ki (04/14/2E/31/2F/27/11/1002…)', m.forbidden.length === 0, m.forbidden.join(' '));
+  const odd = [...new Set(m.cmds.filter(c => !ALLOWED.test(c)))];
+  check('minden kimenő parancs az olvasó engedélyezőlistán van', odd.length === 0, odd.join(' '));
+}
+function noErrors(errors){ check('nincs JavaScript-hiba a lapon', errors.length === 0, errors.join(' | ')); }
+
+/* ---------- 1. Fő folyamat (újabb, EU6 DID-család) ---------- */
+async function fo(browser){
+  const {ctx, page, errors} = await open(browser);
+  const st0 = await text(page, '#status');
+  const ver = await page.evaluate(() => window.__dpf.VERSION);
+  check(`betölt, a verzió (${ver}) látszik az állapotsorban`, st0.includes(`(${ver})`), st0);
+
+  check('csatlakozás és DID-próbálás lefut', await connectOk(page), await text(page, '#status'));
+  const st = await text(page, '#status');
+  check('11/13 jel kap DID-et', /11\/13/.test(st), st);
+  const req = await page.evaluate(() => window.__mock.requestOptions);
+  check('requestDevice: acceptAllDevices + optionalServices tartalmazza a Vgate szolgáltatást', req && req.acceptAllDevices && (req.optionalServices || []).includes(SVC), JSON.stringify(req));
+  const init = await page.evaluate(() => window.__mock.cmds.slice(0, 10));
+  check('inicializálás: ATZ ATE0 ATL0 ATS0 ATH0 ATSP6 ATAT1 ATSH7E0 ATCRA7E8 0100', init.join(' ') === 'ATZ ATE0 ATL0 ATS0 ATH0 ATSP6 ATAT1 ATSH7E0 ATCRA7E8 0100', init.join(' '));
+  const map = await page.evaluate(() => window.__dpf.mapping());
+  check('hozzárendelés: 208B / 208C / 208D / 207D / 406C', map.sootCalc?.did === '208B' && map.sootMeas?.did === '208C' && map.distRegen?.did === '208D' && map.regenDur?.did === '207D' && map.ash?.did === '406C', JSON.stringify(map));
+  check('7F 22 78 (válasz függőben) után újrapróbálja a DID-et', await page.evaluate(() => window.__mock.count(/^22406C$/)) >= 2);
+  const sup = await page.evaluate(() => window.__dpf.supported());
+  check('támogatott PID-ek felderítése több blokkon át (0100…01A0)', sup.includes('8B') && sup.includes('A6') && sup.includes('7A'), sup.join(' '));
+
+  check('élő értékek megjelennek', await until(page, () => { const v = window.__dpf.values; return v.rpm != null && v.ash != null && v.maf != null && v.dpfDp != null; }, null, 12000));
+  check('hamu: 102,40 g', (await text(page, '#v-ash')).includes('102,40'), await text(page, '#v-ash'));
+  check('km-óra: 350 123 km', /350\s123/.test(await text(page, '#v-odo')), await text(page, '#v-odo'));
+  check('mért/számított arány: 1,40', (await text(page, '#v-ratio')).includes('1,40'), await text(page, '#v-ratio'));
+  check('nyomáskülönbség az OBD 7A-ból: −5,0 hPa (többkeretes válasz)', /[-−]5,0/.test(await text(page, '#v-dp')), await text(page, '#v-dp'));
+  const std = await text(page, '#stdTable');
+  check('szabványos OBD-tábla (MAF, töltőnyomás, DPF-hőm.)', std.includes('Légtömeg (MAF)') && std.includes('Töltőnyomás') && std.includes('DPF bemenet hőm.'), std.slice(0, 200));
+  check('banner: Normál üzem', (await text(page, '#banner')) === 'Normál üzem', await text(page, '#banner'));
+  await shot(page, '1-elo');
+
+  check('regenerálás felismerve (banner)', await until(page, () => document.getElementById('banner').textContent === 'Regenerálás folyamatban', null, 25000), await text(page, '#banner'));
+  check('regen közben DPF előtt 625 °C', await until(page, () => document.getElementById('v-tBefore').textContent.includes('625'), null, 5000), await text(page, '#v-tBefore'));
+  await shot(page, '2-regen');
+  check('a regenerálás befejezettként zárul (km-nullázódás)', await until(page, () => window.__dpf.regen.log.some(e => e.status === 'befejezett'), null, 30000), JSON.stringify(await logOf(page)));
+  let L = await logOf(page);
+  const e = L[0] || {};
+  check('egyetlen napló-bejegyzés', L.length === 1, JSON.stringify(L));
+  check('időtartam ≈ 12 s', e.dur > 8 && e.dur < 17, e.dur);
+  check('intervallum ≈ 31 km', e.interval > 31 && e.interval < 32, e.interval);
+  check('max. hőmérséklet 625 °C', e.maxT === 625, e.maxT);
+  check('korom előtte > utána', e.sootCalc0 > e.sootCalc1, `${e.sootCalc0} → ${e.sootCalc1}`);
+  check('banner visszaáll: Normál üzem', await until(page, () => document.getElementById('banner').textContent === 'Normál üzem', null, 5000), await text(page, '#banner'));
+
+  await tab(page, 'log');
+  const lt = await text(page, '#logTable');
+  check('Napló fül: befejezett sor, 31,x km', lt.includes('befejezett') && /31,\d km/.test(lt), lt.slice(0, 200));
+  await shot(page, '3-naplo');
+
+  await sleep(1500);   // a nullázódás utáni minta is kerüljön be
+  const rep = await page.evaluate(async () => { const s = await window.__dpf.idbAll(); return {n: s.length, log: window.__dpf.replayRegen(s).log.map(e => e.status)}; });
+  check('újraszámolás a mintákból ugyanazt adja (1 befejezett)', rep.log.length === 1 && rep.log[0] === 'befejezett', `${rep.n} minta → ${JSON.stringify(rep.log)}`);
+
+  await page.click('#btnDtc');
+  check('hibakódok kiolvasva', await until(page, () => /VAG motorvezérlő/.test(document.getElementById('dtcOut').textContent), null, 15000), await text(page, '#dtcOut'));
+  const dtc = await text(page, '#dtcOut');
+  check('OBD: P0673, P0401, hibalámpa ég', dtc.includes('P0673') && dtc.includes('P0401') && dtc.includes('Hibalámpa: ég'), dtc);
+  check('VAG UDS: 04986 – P067300 izzítógyertya, 2 „nem hiba” bejegyzés', dtc.includes('04986') && dtc.includes('P067300') && dtc.includes('2 bejegyzés'), dtc);
+
+  const c1 = await download(page, '#btnCsvRegen');
+  check('regenerálások CSV: BOM, pontosvessző, tizedesvessző', c1.text.charCodeAt(0) === 0xFEFF && c1.text.includes('kezdes;vege;idotartam_s') && /;31,\d+;/.test(c1.text), c1.text.slice(0, 200));
+  const c2 = await download(page, '#btnCsvSamples');
+  const rows = c2.text.trim().split('\n');
+  check('minták CSV: fejléc + legalább 5 sor', rows.length >= 6 && rows[0].includes('sootCalc') && rows[0].includes('distRegen'), `${rows.length} sor`);
+
+  const ex = await download(page, '#btnExport');
+  let j = null; try { j = JSON.parse(ex.text); } catch (err) { check('JSON export értelmezhető', false, err.message); }
+  if (j) {
+    check('export: verzió, kapcsolat', j.verzio === ver && j.kapcsolat === true, j.verzio);
+    check('export: adapter AT-infók (ATI, ATRV)', /ELM327/.test(j.adapter?.ATI) && /12\.6V/.test(j.adapter?.ATRV), JSON.stringify(j.adapter));
+    check('export: alvázszám OBD-ből és UDS-ből (többkeretes)', j.vin_obd_szoveg === 'TESZTVIN000000000' && j.vin_uds_szoveg === 'TESZTVIN000000000', `${j.vin_obd_szoveg} / ${j.vin_uds_szoveg}`);
+    check('export: ECU-cikkszám és szoftver', j.ecu_szam_uds === '04L906000XX' && j.ecu_sw_uds === '9999', `${j.ecu_szam_uds} / ${j.ecu_sw_uds}`);
+    check('export: OBD-pillanatkép (dpfDp = −5)', Math.abs(j.obd_pillanatkep?.dpfDp + 5) < 0.01, j.obd_pillanatkep?.dpfDp);
+    check('export: DID-pillanatkép (hamu 102,4 g)', Math.abs(j.did_pillanatkep?.ash?.ertek - 102.4) < 0.01, JSON.stringify(j.did_pillanatkep?.ash));
+    check('export: OBD 03/07/0A hibakódok', JSON.stringify(j.hibakodok?.tarolt?.codes) === '["P0673","P0401"]' && j.hibakodok?.fuggo?.codes?.length === 0 && JSON.stringify(j.hibakodok?.allando?.codes) === '["P0673"]', JSON.stringify(j.hibakodok));
+    check('export: VAG UDS 1 hiba + 2 nem-hiba', j.hibakodok?.vag?.codes?.length === 1 && j.hibakodok.vag.nemHiba === 2, JSON.stringify(j.hibakodok?.vag));
+    check('export: napló, összegzés, minták, regen-állapot', j.regeneralasi_naplo?.length === 1 && j.osszegzes?.befejezett === 1 && j.mintak?.length >= 5 && j.regen_allapot, JSON.stringify(j.osszegzes));
+  }
+
+  await tab(page, 'set');
+  await page.fill('#scFrom', '20A0'); await page.fill('#scTo', '20B8'); await page.fill('#scTarget', '259'); await page.fill('#scTol', '2');
+  await page.click('#btnScan');
+  check('DID-kereső lefut', await until(page, () => /kész/.test(document.getElementById('scanInfo').textContent), null, 30000), await text(page, '#scanInfo'));
+  const sc = await page.$$eval('#scanTable tbody tr', trs => trs.map(t => ({did: t.cells[0].textContent, hit: t.className === 'hit'})));
+  check('kereső: 20A1 találat (259 °C, k10), 20B4 megtalálva', sc.length === 2 && sc[0].did === '20A1' && sc[0].hit && sc.some(r => r.did === '20B4' && !r.hit), JSON.stringify(sc));
+  await shot(page, '4-kereso');
+  const n0 = await page.evaluate(() => window.__mock.count(/^010C$/)); await sleep(3500);
+  check('a lekérdezés a kereső után újraindul', await page.evaluate(() => window.__mock.count(/^010C$/)) > n0);
+
+  await page.fill('#conCmd', 'ATRV'); await page.click('#btnCon');
+  check('Konzol: ATRV → 12.6V', await until(page, () => document.getElementById('conLog').textContent.includes('ATRV → 12.6V'), null, 8000));
+
+  await page.evaluate(() => window.__mock.failWrites(3000));
+  check('BLE-írási hiba (Bluefy, puszta szám) → érthető üzenet a konzolban', await until(page, () => document.getElementById('conLog').textContent.includes('BLE-írás sikertelen, kód: 2'), null, 6000));
+  await sleep(3500);
+  const n1 = await page.evaluate(() => window.__mock.count(/^010C$/)); await sleep(3000);
+  check('a hibák után a lekérdezés magától folytatódik', await page.evaluate(() => window.__mock.count(/^010C$/)) > n1 && await page.evaluate(() => document.getElementById('dot').classList.contains('on')));
+
+  await readOnlyChecks(page);
+
+  // Ismert gyenge pont: a Konzol bármit továbbít. A mock nem hajtja végre, csak rögzíti.
+  await page.fill('#conCmd', '14FFFFFF'); await page.click('#btnCon'); await sleep(800);
+  const leaked = await page.evaluate(() => window.__mock.forbidden.slice());
+  if (leaked.length) warn('ISMERT KOCKÁZAT: a Konzol továbbítja a tiltott parancsot (14FFFFFF = hibatörlés) – engedélyezőlista kell', leaked.join(' '));
+  else check('a Konzol nem enged tiltott parancsot', true);
+
+  await page.click('#btnConnect');
+  check('bontás: „Kapcsolat bontva.”', await statusIs(page, /Kapcsolat bontva/, 5000), await text(page, '#status'));
+  noErrors(errors);
+  await ctx.close();
+}
+
+/* ---------- 2. Régi (EU5) DID-család: tartalék DID-ek, hőmérséklet-alapú felismerés ---------- */
+async function eu5(browser){
+  const {ctx, page, errors} = await open(browser, {family: 'eu5', regenStart: 8, regenEnd: 20});
+  check('csatlakozás', await connectOk(page), await text(page, '#status'));
+  const st = await text(page, '#status');
+  check('9/13 jel (nincs 207D, 20D8)', /9\/13/.test(st), st);
+  const map = await page.evaluate(() => window.__dpf.mapping());
+  check('tartalék DID-ek: 114F / 114E / 1156 / 115E / 178C', map.sootCalc?.did === '114F' && map.sootMeas?.did === '114E' && map.distRegen?.did === '1156' && map.timeRegen?.did === '115E' && map.ash?.did === '178C' && !map.regenDur, JSON.stringify(map));
+  check('hamu (178C, /10): 102,40 g', await until(page, () => document.getElementById('v-ash').textContent.includes('102,40'), null, 10000), await text(page, '#v-ash'));
+  check('regen felismerve DPF előtti hőmérsékletből (≥ 520 °C)', await until(page, () => window.__dpf.regen.active, null, 20000));
+  check('befejezett az 1156 nullázódásakor', await until(page, () => window.__dpf.regen.log.some(e => e.status === 'befejezett'), null, 25000), JSON.stringify(await logOf(page)));
+  const L = await logOf(page);
+  check('egy bejegyzés, intervallum ≈ 31 km', L.length === 1 && L[0].interval > 31 && L[0].interval < 32, JSON.stringify(L));
+  await readOnlyChecks(page);
+  noErrors(errors);
+  await ctx.close();
+}
+
+/* ---------- 3. Bluetooth-kapcsolat megszakad regen közben → újracsatlakozás, ugyanaz a regen folytatódik ---------- */
+async function megszakadas(browser){
+  const {ctx, page, errors} = await open(browser, {regenStart: 6, regenEnd: 26});
+  check('csatlakozás', await connectOk(page), await text(page, '#status'));
+  check('regen indul', await until(page, () => window.__dpf.regen.active, null, 15000));
+  await page.evaluate(() => window.__mock.drop());
+  check('kapcsolat elveszett → banner „Nincs kapcsolat”', await until(page, () => document.getElementById('banner').textContent === 'Nincs kapcsolat', null, 3000), await text(page, '#banner'));
+  check('a megszakadás nem zárja le a regent (adathézag ≠ motorleállás)', await page.evaluate(() => window.__dpf.regen.active && window.__dpf.regen.log.length === 1));
+  check('automatikus újracsatlakozás', await statusIs(page, /Újra kapcsolódva/, 15000), await text(page, '#status'));
+  await shot(page, '5-ujrakapcsolodas');
+  check('a regen folytatódik, majd befejezett', await until(page, () => window.__dpf.regen.log.some(e => e.status === 'befejezett'), null, 30000), JSON.stringify(await logOf(page)));
+  const L = await logOf(page);
+  check('továbbra is egyetlen bejegyzés', L.length === 1, JSON.stringify(L));
+  await readOnlyChecks(page);
+  noErrors(errors);
+  await ctx.close();
+}
+
+/* ---------- 4. Motorleállás regen közben, nullázódás nélkül → megszakadt ---------- */
+async function motorleallas(browser){
+  const {ctx, page, errors} = await open(browser, {regenStart: 6, regenEnd: 60, engineOffAt: 13});
+  check('csatlakozás', await connectOk(page), await text(page, '#status'));
+  check('regen indul', await until(page, () => window.__dpf.regen.active, null, 15000));
+  check('motorleállás → „megszakadt (motor leállt, nem nullázódott)”', await until(page, () => window.__dpf.regen.log.some(e => /^megszakadt \(motor leállt/.test(e.status)), null, 20000), JSON.stringify(await logOf(page)));
+  await tab(page, 'log');
+  await shot(page, '6-megszakadt');
+  noErrors(errors);
+  await ctx.close();
+}
+
+/* ---------- 5. Csatlakozási hibák (Bluefy / adapter foglalt) ---------- */
+async function hibak(browser){
+  const cases = [
+    [{gattError: 'network'}, /^Hiba \(Bluetooth-kapcsolat \(GATT\)\): Nem jött létre Bluetooth-kapcsolat/, 'GATT NetworkError (pl. a DPF Scan foglalja az adaptert)'],
+    [{gattError: 'bare'}, /^Hiba \(Bluetooth-kapcsolat \(GATT\)\): ismeretlen hiba$/, 'üzenet nélküli hiba (v1: „Hiba: undefined”)'],
+    [{requestError: 'number'}, /^Hiba \(eszköz kiválasztása\): Nem lett adapter kiválasztva/, 'Bluefy: puszta szám a requestDevice-ból'],
+    [{requestError: 'cancel'}, /^Hiba \(eszköz kiválasztása\): Az eszközválasztás meg lett szakítva/, 'választó bezárva']
+  ];
+  for (const [cfg, re, label] of cases) {
+    const {ctx, page, errors} = await open(browser, cfg);
+    await page.click('#btnConnect');
+    const ok = await statusIs(page, re, 5000), st = await text(page, '#status');
+    check(label + ' → érthető hibasor', ok && !/undefined/.test(st), st);
+    check('  …és a Csatlakozás gomb újra használható', await page.$eval('#btnConnect', b => !b.disabled && b.textContent === 'Csatlakozás'));
+    noErrors(errors);
+    await ctx.close();
+  }
+  {
+    const {ctx, page} = await open(browser, {noBluetooth: true});
+    const st = await text(page, '#status');
+    check('nincs Web Bluetooth (Safari) → Bluefy-javaslat', /Bluefy/.test(st), st);
+    await ctx.close();
+  }
+  {
+    const {ctx, page, errors} = await open(browser, {writeWithoutResponse: true});
+    check('writeWithoutResponse tulajdonságú karakterisztikával is működik', await connectOk(page), await text(page, '#status'));
+    noErrors(errors);
+    await ctx.close();
+  }
+}
+
+/* ---------- 6. Robusztusság: kitöltő bájtok a többkeretes válasz végén ---------- */
+async function kitoltes(browser){
+  const {ctx, page} = await open(browser, {pad: 0xAA, regenStart: 999, regenEnd: 1000});
+  check('csatlakozás', await connectOk(page), await text(page, '#status'));
+  await tab(page, 'log');
+  await page.click('#btnDtc');
+  await until(page, () => /VAG motorvezérlő/.test(document.getElementById('dtcOut').textContent), null, 15000);
+  const dtc = await text(page, '#dtcOut');
+  if (/11184810|AAAAAA/.test(dtc)) warn('ha az adapter a többkeretes válasz kitöltő bájtjait is kiírja, a VAG DTC-lista egy hamis kódot kap (a 0:/1: hossz-fejlécet a parser nem használja)', dtc);
+  else check('kitöltő bájtok mellett is helyes VAG DTC-lista', true);
+  await ctx.close();
+}
+
+(async () => {
+  const which = (process.argv[2] || process.env.BROWSER || 'chromium').toLowerCase();
+  const list = which === 'all' ? ['chromium', 'webkit'] : [which];
+  const server = await serve(); url = `http://127.0.0.1:${server.address().port}/`;
+  const t0 = Date.now();
+  for (const name of list) {
+    bname = name;
+    let browser;
+    try { browser = await pw[name].launch(); }
+    catch (e) { scen = 'indítás'; check(`${name} indítása`, false, e.message.split('\n')[0] + ` – telepítés: test/node_modules/.bin/playwright install ${name}`); continue; }
+    for (const [fn, label] of [[fo, 'Fő folyamat: csatlakozás, élő adatok, regenerálás, exportok, hibakódok, kereső'], [eu5, 'Régi (EU5) DID-család, hőmérséklet-alapú felismerés'],
+      [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)']]) {
+      scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
+      try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }
+    }
+    await browser.close();
+  }
+  server.close();
+  const fail = results.filter(r => r.ok === false), warns = results.filter(r => r.warn), pass = results.filter(r => r.ok);
+  console.log(`\n${fail.length ? '✘' : '✔'} ${pass.length} sikeres, ${fail.length} sikertelen, ${warns.length} figyelmeztetés · ${Math.round((Date.now() - t0) / 1000)} s`);
+  for (const f of fail) console.log(`  ✘ [${f.b}/${f.s}] ${f.name}`);
+  for (const w of warns) console.log(`  ⚠ [${w.b}/${w.s}] ${w.name}`);
+  process.exit(fail.length ? 1 : 0);
+})();
