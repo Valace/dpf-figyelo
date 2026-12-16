@@ -30,6 +30,6 @@ node test/run.js all        # mindkettő (~4 perc)
 3. Kapcsolatvesztés regen közben: újracsatlakozás, ugyanaz a regen folytatódik.
 4. Motorleállás regen közben: „megszakadt”.
 5. Csatlakozási hibák: érthető hibasor, nincs „undefined”.
-6. Kitöltő bájtok: robusztussági ellenőrzés (figyelmeztetés, nem hiba).
+6. Kitöltő bájtok: a többkeretes válaszok a hossz-fejléc szerint vágódnak (VAG DTC, OBD 7A, parseHex-egységpróbák a valódi IOS-Vlink 0x55-ös kitöltésével).
 
 A ⚠ figyelmeztetések ismert kockázatok, nem buktatják a tesztet. Képernyőképeket (`shot-*.png`) és exportokat (`*.csv`, `*.json`) ír a `test/` mappába – ezeket a `.gitignore` kizárja, ne commitold.

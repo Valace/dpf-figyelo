@@ -173,7 +173,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v6';
+const VERSION = 'v7';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
@@ -292,12 +292,20 @@ class Elm {
   disconnect(){ try { this.dev?.gatt?.disconnect(); } catch {} }
 }
 
-/* Válasz-értelmezés: egy- és többkeretes (0:,1:,...) formátum, szóközök nélkül */
+/* Válasz-értelmezés: egy- és többkeretes (0:,1:,...) formátum, szóközök nélkül.
+   Többkeretes válasznál az első sor a teljes hossz (3 hexa jegy, bájtban): a keretek összefűzött adatát erre vágjuk,
+   mert egyes adapterek (a valódi IOS-Vlink is: …5555) az utolsó keretet kitöltő bájtokkal írják ki. */
 function parseHex(raw){
-  const lines = raw.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && !/^(SEARCHING|BUS INIT|STOPPED|OK$)/i.test(l));
-  const multi = lines.some(l => /^[0-9A-F]:/i.test(l));
-  let hex = multi ? lines.filter(l => /^[0-9A-F]:/i.test(l)).map(l => l.slice(2)).join('') : lines.join('');
-  return hex.replace(/\s+/g,'').toUpperCase();
+  const lines = raw.split(/[\r\n]+/).map(l => l.replace(/\s+/g,'').toUpperCase()).filter(l => l && !/^(SEARCHING|BUSINIT|STOPPED|OK$)/.test(l));
+  if (!lines.some(l => /^[0-9A-F]:/.test(l))) return lines.join('');
+  let hex = '', cur = '', len = 0;
+  const flush = () => { hex += len ? cur.slice(0, len * 2) : cur; cur = ''; len = 0; };
+  for (const l of lines) {
+    if (/^[0-9A-F]{3}$/.test(l)) { flush(); len = parseInt(l, 16); }   // páratlan hossz: bájtadat nem lehet, csak hossz-fejléc
+    else if (/^[0-9A-F]:/.test(l)) cur += l.slice(2);
+  }
+  flush();
+  return hex;
 }
 /* Páros (bájthatáron lévő) előfordulás keresése */
 function findResp(hex, pre){ let i = hex.indexOf(pre); while (i >= 0 && i % 2) i = hex.indexOf(pre, i + 1); return i; }

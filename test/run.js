@@ -290,8 +290,24 @@ async function kitoltes(browser){
   await page.click('#btnDtc');
   await until(page, () => /VAG motorvezérlő/.test(document.getElementById('dtcOut').textContent), null, 15000);
   const dtc = await text(page, '#dtcOut');
-  if (/11184810|AAAAAA/.test(dtc)) warn('ha az adapter a többkeretes válasz kitöltő bájtjait is kiírja, a VAG DTC-lista egy hamis kódot kap (a 0:/1: hossz-fejlécet a parser nem használja)', dtc);
-  else check('kitöltő bájtok mellett is helyes VAG DTC-lista', true);
+  check('kitöltő bájtok mellett nincs hamis VAG-kód (0xAAAAAA)', !/11184810|AAAAAA/.test(dtc), dtc);
+  check('kitöltő bájtok mellett is megvan a valódi VAG-kód (04986)', /04986/.test(dtc), dtc);
+  check('kitöltő bájtok mellett is helyes nyomáskülönbség (OBD 7A, többkeretes)', await until(page, () => Math.abs(window.__dpf.values.dpfDp + 5) < 0.01, null, 8000),
+    String(await page.evaluate(() => window.__dpf.values.dpfDp)));
+  /* parseHex közvetlenül: a hossz-fejléc szerint vág (a valódi IOS-Vlink 0x55-tel tölt ki, 12-15-i export) */
+  const ph = await page.evaluate(() => { const p = window.__dpf.parseHex; return {
+    pad: p('009\r0: 41 69 3F 35 35 80\r1: 56 56 80 55 55 55 55\r\r'),
+    vag: p('00B\r0:5902FF001371\r1:4000137A275555\r'),
+    nolen: p('0:5902FF001371\r1:400013\r'),
+    two: p('7F2278\r009\r0:41693F353580\r1:56568055555555\r'),
+    single: p('41 0C 1A F8\r\r'),
+    nodata: p('SEARCHING...\rNO DATA\r') }; });
+  check('parseHex: 9 bájtos válaszról levágja a 4 kitöltő bájtot', ph.pad === '41693F353580565680', ph.pad);
+  check('parseHex: VAG 19 02 FF – két teljes DTC marad, a 5555 nem', ph.vag === '5902FF0013714000137A27', ph.vag);
+  check('parseHex: hossz-fejléc nélkül nem vág (régi viselkedés)', ph.nolen === '5902FF001371400013', ph.nolen);
+  check('parseHex: a 7F 22 78 sor után érkező többkeretes válasz', ph.two === '41693F353580565680', ph.two);
+  check('parseHex: egykeretes válasz változatlan', ph.single === '410C1AF8', ph.single);
+  check('parseHex: NO DATA felismerhető marad', ph.nodata === 'NODATA', ph.nodata);
   await ctx.close();
 }
 
