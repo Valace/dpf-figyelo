@@ -17,7 +17,8 @@ node test/run.js all        # mindkettő (~4 perc)
 - ELM327: AT-parancsok, visszhang/szóköz/sorvég állapot, többkeretes (`0:`, `1:`) válaszok.
 - Motorvezérlő: Mode 01 PID-ek bitmaszkokkal (0100…01A0), 03/07/0A hibakódok (P0673, P0401), 0902 alvázszám (hamis),
   UDS 22 DID-ek (EU6: 208x/207D/406C, vagy `family:'eu5'`: 114F/114E/1156/115E/178C), 7F 22 78 egyszer, 1902FF (VAG, 3 bájtos DTC),
-  két „ismeretlen” DID a keresőhöz (20A1 = DPF felület k10, 20B4 = nyomáskülönbség s16).
+  két „ismeretlen” DID a keresőhöz (20A1 = DPF felület k10, 20B4 = nyomáskülönbség s16); `dp14f5:'ext'` esetén a 14F5 (Δp) csak 1003 után válaszol
+  (alapban 7F 22 31), a munkamenet 5 s kérés nélkül visszaesik alapba; `no7A` = nincs OBD 7A (mint a valódi autón).
 - Időzítés a `requestDevice`-tól: regen 10–22 s között, utána a km-számláló nullázódik.
 - Hibák: kapcsolatvesztés (`__mock.drop()`), Bluefy-szerű számkódos írási hiba (`__mock.failWrites(ms)`), GATT NetworkError,
   üzenet nélküli hiba, motorleállás regen közben, kitöltő bájtok a többkeretes válaszban.
@@ -31,5 +32,6 @@ node test/run.js all        # mindkettő (~4 perc)
 4. Motorleállás regen közben: „megszakadt”.
 5. Csatlakozási hibák: érthető hibasor, nincs „undefined”.
 6. Kitöltő bájtok: a többkeretes válaszok a hossz-fejléc szerint vágódnak (VAG DTC, OBD 7A, parseHex-egységpróbák a valódi IOS-Vlink 0x55-ös kitöltésével).
+7. Nyomáskülönbség: 14F5 kiterjesztett munkamenetből, térfogatáram és ellenállás, regen alatt visszalépés alapba (1001) és se 1003, se 14F5, regen után újra belépés, álló motoros offset.
 
 A ⚠ figyelmeztetések ismert kockázatok, nem buktatják a tesztet. Képernyőképeket (`shot-*.png`) és exportokat (`*.csv`, `*.json`) ír a `test/` mappába – ezeket a `.gitignore` kizárja, ne commitold.

@@ -311,6 +311,35 @@ async function kitoltes(browser){
   await ctx.close();
 }
 
+/* ---------- 7. Nyomáskülönbség (14F5, csak kiterjesztett munkamenetben), regen alatt nincs munkamenet-váltás, offset ---------- */
+async function nyomas(browser){
+  const {ctx, page, errors} = await open(browser, {family: 'eu5', dp14f5: 'ext', no7A: true, dpRun: 12, dpOff: 1, regenStart: 14, regenEnd: 26, engineOffAt: 36});
+  await page.evaluate(() => localStorage.setItem('dpf.optExt', 'true'));
+  await page.reload(); await page.evaluate(() => window.__dpf && window.__dpf.bootP);
+  check('csatlakozás', await connectOk(page), await text(page, '#status'));
+  const map = await page.evaluate(() => window.__dpf.mapping());
+  check('Δp: 14F5 (s16, hPa), kiterjesztett munkamenetből', map.dp?.did === '14F5' && map.dp?.ext === true, JSON.stringify(map.dp));
+  check('Δp kijelzés: 12,0 hPa', await until(page, () => /12,0/.test(document.getElementById('v-dp').textContent), null, 8000), await text(page, '#v-dp'));
+  check('térfogatáram ≈ 29 l/s és ellenállás ≈ 0,41 hPa/(l/s)', await until(page, () => { const v = window.__dpf.values; return Math.abs(v.vflow - 29.0) < 1 && Math.abs(v.dpRes - 0.413) < 0.02; }, null, 8000),
+    JSON.stringify(await page.evaluate(() => ({vflow: window.__dpf.values.vflow, dpRes: window.__dpf.values.dpRes}))));
+  check('regen indul', await until(page, () => window.__dpf.regen.active, null, 20000));
+  const i0 = await page.evaluate(() => window.__mock.cmds.length);
+  check('regen alatt visszalép alap munkamenetbe (1001)', await until(page, i => window.__mock.cmds.slice(i - 3).includes('1001') && !window.__dpf.dpState().extSession, i0, 6000));
+  check('regen befejezett', await until(page, () => window.__dpf.regen.log.some(e => e.status === 'befejezett'), null, 25000), JSON.stringify(await logOf(page)));
+  const i1 = await page.evaluate(() => window.__mock.cmds.length);
+  const during = await page.evaluate(([a, b]) => window.__mock.cmds.slice(a, b), [i0, i1]);
+  check('regen alatt egyetlen 1003 sem ment ki, és 14F5 sem', !during.includes('1003') && !during.includes('2214F5'), during.filter(c => /^10|14F5/.test(c)).join(' '));
+  check('regen után újra kiterjesztett munkamenet és Δp-olvasás', await until(page, i => { const c = window.__mock.cmds.slice(i); return c.includes('1003') && c.includes('2214F5') && window.__dpf.dpState().extSession; }, i1, 8000));
+  check('álló motornál offset rögzítve: 1,0 hPa (rendben)', await until(page, () => { const o = window.__dpf.dpState().dpOffset; return o && Math.abs(o.v - 1) < 0.01; }, null, 25000), JSON.stringify(await page.evaluate(() => window.__dpf.dpState())));
+  check('offset kijelzés: „rendben”', await until(page, () => /1,0 hPa.*rendben/.test(document.getElementById('v-dpInfo').textContent), null, 4000), await text(page, '#v-dpInfo'));
+  await shot(page, 'nyomas');
+  const smp = await page.evaluate(async () => (await window.__dpf.idbAll()).filter(s => s.vflow != null && s.dpRes != null).length);
+  check('a mérési mintákban ott a térfogatáram és az ellenállás', smp > 0, smp);
+  await readOnlyChecks(page);
+  noErrors(errors);
+  await ctx.close();
+}
+
 (async () => {
   const which = (process.argv[2] || process.env.BROWSER || 'chromium').toLowerCase();
   const list = which === 'all' ? ['chromium', 'webkit'] : [which];
@@ -322,7 +351,8 @@ async function kitoltes(browser){
     try { browser = await pw[name].launch(); }
     catch (e) { scen = 'indítás'; check(`${name} indítása`, false, e.message.split('\n')[0] + ` – telepítés: test/node_modules/.bin/playwright install ${name}`); continue; }
     for (const [fn, label] of [[fo, 'Fő folyamat: csatlakozás, élő adatok, regenerálás, exportok, hibakódok, kereső'], [eu5, 'Régi (EU5) DID-család, hőmérséklet-alapú felismerés'],
-      [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)']]) {
+      [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)'],
+      [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset']]) {
       scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
       try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }
     }

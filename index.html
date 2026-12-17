@@ -77,6 +77,7 @@ label.chk input{width:22px;min-height:22px}
     <div class="card"><h3>Hamu</h3><div class="big b" id="v-ash">–<small>g</small></div><div class="sub" id="v-odo">km-óra: –</div></div>
     <div class="card"><h3>Hőm. DPF előtt</h3><div class="big b" id="v-tBefore">–<small>°C</small></div><div class="sub" id="v-tAfter">után: –</div></div>
     <div class="card"><h3>Nyomáskülönbség</h3><div class="big" id="v-dp">–<small>hPa</small></div><div class="sub" id="v-tSurface">felület: –</div></div>
+    <div class="card wide"><h3>Nyomáskülönbség-próba (érzékelő / DPF)</h3><div id="v-dpInfo" class="sub">–</div><div class="note" style="margin-top:6px">Tájékoztató (műhely-/fórumértékek, nem gyári): álló motor, gyújtás: 0 ± 2 hPa · meleg alapjárat: 3–9 tiszta, 10–18 telített, &gt; 25 túltelített · 2500–3000/perc: 18–40 tiszta. Ha az offset rendben, de melegen magas a Δp → DPF/hamu vagy utána lévő szűkület; ha gázadásra nem nő vagy negatív → cső szakadt/felcserélt. Az ellenállást regen után és ~20 km-rel később érdemes összevetni.</div></div>
     <div class="card wide"><h3>DPF előtti hőmérséklet</h3><canvas class="spark" id="sp-temp"></canvas></div>
     <div class="card"><h3>Fordulat / sebesség</h3><div class="big" id="v-rpm">–<small>1/min</small></div><div class="sub" id="v-speed">– km/h</div></div>
     <div class="card"><h3>Hűtőfolyadék / olaj</h3><div class="big" id="v-coolant">–<small>°C</small></div><div class="sub" id="v-oil">olaj: –</div></div>
@@ -159,7 +160,7 @@ const SIGNALS = {
   tBefore:{label:'Hőm. DPF előtt',unit:'°C',min:-40,max:1100,fast:true,cands:[['11B2','k10',1,0]]},
   tAfter:{label:'Hőm. DPF után',unit:'°C',min:-40,max:1100,fast:true,cands:[['10F9','k10',1,0]]},
   tSurface:{label:'Hőm. DPF felület',unit:'°C',min:-40,max:1100,fast:true,cands:[]},
-  dp:{label:'Nyomáskülönbség',unit:'hPa',min:-50,max:1000,fast:true,cands:[]},
+  dp:{label:'Nyomáskülönbség',unit:'hPa',min:-50,max:1000,fast:true,cands:[['14F5','s16',1,0]]},   // 14F5: EA288 DPF Δp, hPa (nyílt forrású projektek szerint; skálázás az offset-próbával ellenőrizendő)
   oilTemp:{label:'Olajhőmérséklet',unit:'°C',min:-40,max:200,fast:false,cands:[['11BE','k10',1,0]]},
   fuelRegen:{label:'Üzemanyag regen óta',unit:'l',min:0,max:5000,fast:false,cands:[['20D8','u16',0.01,0]]},
   odo:{label:'Km-óra',unit:'km',min:0,max:2e6,fast:false,cands:[['295A','u24',1,0]]}
@@ -173,7 +174,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v7';
+const VERSION = 'v8';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
@@ -347,25 +348,48 @@ let mapping = store.get('mapping', {});   // key -> {did,dec,factor,offset,auto}
 const values = {}, raws = {};
 async function probe(force){
   setStatus('Ismert lekérdezések próbálása…');
+  /* 1. menet alap munkamenetben, 2. menet (csak a hiányzókra) kiterjesztettben, ha be van kapcsolva és nincs regen.
+     Így az "ext" jelzés csak azokon a DID-eken lesz, amelyek tényleg csak 1003 után válaszolnak (regen alatt ezek szünetelnek). */
+  if (extSession && !regenBusy()) { const r = parseHex(await elm.cmd('1001')); extSession = false; conLog('1001 → ' + r); }
+  const todo = [];
   for (const [k, s] of Object.entries(SIGNALS)) {
     const cur = mapping[k];
     if (cur && !cur.auto && !force) continue;
+    if (cur && cur.ext && !extSession && regenBusy()) continue;   // regen közben nem lépünk 1003-ba → a kiterjesztett DID-et megtartjuk
     delete mapping[k];
-    for (const [did, dec, factor, offset] of s.cands) {
-      const r = await readDid(did);
-      if (r.err && r.nrc && ['7F','11','22','33'].includes(r.nrc) && !extSession && $('optExt').checked) { await enterExt(); }
-      const r2 = r.err && extSession ? await readDid(did) : r;
-      if (r2.bytes) {
-        const v = decode(r2.bytes, dec, factor, offset);
-        if (Number.isFinite(v) && v >= s.min && v <= s.max) { mapping[k] = {did, dec, factor, offset, auto:true}; break; }
-      }
-    }
+    if (!await tryCands(k, s, false)) todo.push(k);
   }
+  if (todo.some(k => SIGNALS[k].cands.length) && $('optExt').checked) {
+    if (!extSession) await enterExt();
+    if (extSession) for (const k of todo) await tryCands(k, SIGNALS[k], true);
+  }
+  if (extSession && !needExt()) { const r = parseHex(await elm.cmd('1001')); extSession = false; conLog('Kiterjesztett munkamenet nem kell (egy DID sem igényli) – 1001 → ' + r); }
   store.set('mapping', mapping); renderMap();
   const found = Object.keys(mapping).length;
   setStatus(`Kapcsolódva. ${found}/${Object.keys(SIGNALS).length} jel elérhető.`);
 }
-async function enterExt(){ const r = parseHex(await elm.cmd('1003')); extSession = r.includes('5003'); conLog('1003 → ' + r); }
+/* Regenerálás közben (vagy forró DPF / szünetelő regen mellett) nem váltunk munkamenetet: nem tudni, megzavarná-e a regent.
+   A már futó kiterjesztett munkamenetből ilyenkor 1001-gyel visszalépünk, a regen után újra belépünk (extPaused). */
+let extPaused = false;
+const needExt = () => Object.values(mapping).some(m => m.ext);
+function regenBusy(){ const t = tIn(); return !!(regen.active || regen.pending || (t != null && t >= RG.REARM)); }
+async function tryCands(k, s, ext){
+  for (const [did, dec, factor, offset] of s.cands) {
+    const r = await readDid(did);
+    if (!r.bytes) continue;
+    const v = decode(r.bytes, dec, factor, offset);
+    if (Number.isFinite(v) && v >= s.min && v <= s.max) { mapping[k] = {did, dec, factor, offset, auto:true, ...(ext ? {ext:true} : {})}; return true; }
+  }
+  return false;
+}
+async function enterExt(){
+  if (regenBusy()) { if (!extPaused) conLog('1003 kihagyva: regenerálás folyamatban / forró DPF – utána lépek be'); extPaused = true; return; }
+  const r = parseHex(await elm.cmd('1003')); extSession = r.includes('5003'); extPaused = false; conLog('1003 → ' + r);
+}
+async function extGuard(){
+  if (extSession && regenBusy()) { const r = parseHex(await elm.cmd('1001')); extSession = false; extPaused = true; conLog('Regenerálás: vissza alap munkamenetbe (1001 → ' + r + ')'); }
+  else if (extPaused && !extSession && !regenBusy() && $('optExt').checked && needExt()) await enterExt();
+}
 
 /* ---------- Kapcsolódás ---------- */
 let connecting = false, reconnectLoop = false, manualDisconnect = false;
@@ -454,7 +478,25 @@ async function onDisconnect(){
 $('btnConnect').onclick = () => { if (connected) { manualDisconnect = true; polling = false; elm.disconnect(); } else connect(); };
 
 /* ---------- Lekérdezési ciklus ---------- */
-let cycle = 0, lastSample = 0, rpmMiss = 0, loopErr = 0, engEv = null, engEvTs = 0;
+let cycle = 0, lastSample = 0, rpmMiss = 0, loopErr = 0, engEv = null, engEvTs = 0, engOffSince = null;
+/* ---------- Nyomáskülönbség-elemzés ----------
+   Térfogatáram a DPF-en: V = MAF · R · T / p  (R = 287 J/kg·K, T = DPF előtti hőm., p = légköri + Δp). A MAF a beszívott levegő;
+   a kipufogógáz tömege ennél néhány %-kal több (üzemanyag) – az összehasonlításhoz elég.
+   Ellenállás = Δp / V: nagyjából független a terheléstől, így menetek és napok között összevethető (csak ≥ 20 l/s fölött, alatta az offset uralja).
+   Offset: Δp álló motornál (≥ 10 s-a nincs fordulat, gyújtás ráadva) – egészséges érzékelőnél 0 ± 2 hPa. */
+const DP_RES_MIN_FLOW = 20, DP_OFF_WAIT = 10000;
+let dpOffset = store.get('dpOffset', null);   // {v, ts}
+function dpCalc(){
+  const dp = fvn('dp'), maf = fvn('maf'), t = tIn(), baro = fv('baro') ?? 101.3;
+  if (dp != null && maf != null && t != null && engineState()) {
+    const vf = maf / 1000 * 287 * (t + 273.15) / (baro * 1000 + dp * 100) * 1000;   // l/s
+    setValue('vflow', vf);
+    if (vf >= DP_RES_MIN_FLOW) setValue('dpRes', dp / vf);
+  }
+  if (dp != null && engineState() === false && engOffSince && Date.now() - engOffSince >= DP_OFF_WAIT) {
+    dpOffset = {v:dp, ts:Date.now()}; store.set('dpOffset', dpOffset);
+  }
+}
 const hist = {sootCalc:[], sootMeas:[], tBefore:[]};
 let loopP = null;
 async function stopPolling(){ const was = polling; polling = false; if (loopP) await loopP; return was; }
@@ -465,10 +507,12 @@ async function pollLoop(){
     const t0 = Date.now();
     try {
       if (elm.alert) await reinit('adapter-jelzés: ' + elm.alert);
+      await extGuard();
       if (extSession) await elm.cmd('3E00', 800);
       let tried = 0, ok = 0;
       for (const [k, m] of Object.entries(mapping)) {
         if (!SIGNALS[k].fast && cycle % 10 !== 0) continue;
+        if (m.ext && !extSession) continue;   // csak kiterjesztett munkamenetben válaszol (regen alatt szünetel)
         const r = await readDid(m.did); tried++;
         if (r.bytes) { const v = decode(r.bytes, m.dec, m.factor, m.offset); raws[k] = r.raw; if (Number.isFinite(v)) { setValue(k, v); ok++; } }
         else raws[k] = r.err;
@@ -482,10 +526,13 @@ async function pollLoop(){
       else { rpmMiss++; if (r0c.nodata && r0d.nodata) eng = false; }
       if (r0d.b && r0d.b.length) setValue('speed', r0d.b[0]);
       engEv = eng; engEvTs = Date.now();
+      engOffSince = eng === false ? (engOffSince || Date.now()) : (eng ? null : engOffSince);
       const tp = tempPids(); for (const p of tp) await readStd(p);
+      if (mapping.dp && supported.includes('10')) await readStd('10');   // MAF minden ciklusban: a térfogatáramhoz egyidejű érték kell
       const dl = diagList().filter(p => !tp.includes(p));
       for (let j = 0; j < Math.min(4, dl.length); j++) { await readStd(dl[diagIdx % dl.length]); diagIdx++; }
       if (!dl.length && cycle % 5 === 0) { const c = await readPid('05'); if (c) setValue('coolant', c[0]-40); }
+      dpCalc();
       cycle++;
       const wasOff = regen.st.offCount >= RG.OFF_CYCLES;
       const rev = regen.feed(liveInput(Date.now()));
@@ -629,7 +676,7 @@ function renderDtc(r){
   $('dtcOut').innerHTML = `<b>Hibalámpa:</b> ${r.hibalampa == null ? '–' : (r.hibalampa ? 'ég' : 'nem ég')}<br><b>Tárolt (OBD 03):</b> ${list(r.tarolt)}<br><b>Függő (07):</b> ${list(r.fuggo)}<br><b>Állandó (0A):</b> ${list(r.allando)}<br><b>VAG motorvezérlő (UDS 19):</b> ${list(v)}${rest}`;
 }
 
-const SAMPLE_KEYS = ['odo','rpm','speed','coolant','oilTemp','sootCalc','sootMeas','ash','distRegen','timeRegen','regenDur','tBefore','tAfter','tSurface','dp','fuelRegen'];
+const SAMPLE_KEYS = ['odo','rpm','speed','coolant','oilTemp','sootCalc','sootMeas','ash','distRegen','timeRegen','regenDur','tBefore','tAfter','tSurface','dp','vflow','dpRes','fuelRegen'];
 /* Csak friss értékek kerülnek a mintába; az elavult (régi) érték helyén null áll */
 const pick = () => Object.fromEntries(SAMPLE_KEYS.concat([...stdKeys].filter(k => !SAMPLE_KEYS.includes(k))).map(k => [k, fv(k)]));
 function makeSample(ts){
@@ -898,6 +945,7 @@ function render(){
   const [tB, tBs] = show(...T_IN_KEYS()), [tA, tAs] = show(...(mapping.tAfter ? ['tAfter'] : ['dpfOutT','egt4'])), [dp, dps] = show(...(mapping.dp ? ['dp'] : ['dpfDp']));
   setVal('v-tBefore', tB, 0, '°C', tBs); setSub('v-tAfter', 'után: ' + (tA != null ? fmt(tA, 0) + ' °C' : '–'), tAs);
   setVal('v-dp', dp, dp != null && Math.abs(dp) < 100 ? 1 : 0, 'hPa', dps);
+  renderDp();
   renderStd(); setSub('v-tSurface', 'felület: ' + (v.tSurface != null ? fmt(v.tSurface, 0) + ' °C' : '–'), isStale('tSurface'));
   const eng = engineState();
   setVal('v-rpm', v.rpm, 0, '1/min', isStale('rpm') || eng === false && rpmMiss > 0);
@@ -911,6 +959,16 @@ function render(){
   spark('sp-soot', [[hist.sootCalc,'#3b9cff'],[hist.sootMeas,'#3fd06b']]);
   spark('sp-temp', [[hist.tBefore,'#ff9a3c']]);
   if ($('tab-set').classList.contains('act')) renderMapValues();
+}
+function renderDp(){
+  const el = $('v-dpInfo'); if (!el) return;
+  const vf = fv('vflow'), res = fv('dpRes');
+  const off = dpOffset ? `${fmt(dpOffset.v, 1)} hPa (${fmtTime(dpOffset.ts)})${Math.abs(dpOffset.v) > 2 ? ' – ⚠ ±2 hPa-n kívül: érzékelő-elmászás gyanú' : ' – rendben'}` : 'még nincs (gyújtás ráadva, álló motor, 10 s)';
+  let hint = '';
+  if (!mapping.dp && connected) hint = $('optExt').checked ? '<br><span class="note">A 14F5 nem válaszolt. Próbáld a DID-keresővel (14F0–14FF).</span>'
+    : '<br><span class="note">A 14F5 alap munkamenetben nem válaszolt: kapcsold be a kiterjesztett munkamenetet (Beállítások), majd „Újrapróbálás (auto)”.</span>';
+  else if (mapping.dp && mapping.dp.ext && !extSession) hint = '<br><span class="note">Regenerálás alatt szünetel (kiterjesztett munkamenet nélkül nem olvasható).</span>';
+  el.innerHTML = `Térfogatáram: <b>${vf != null ? fmt(vf, 0) + ' l/s' : '–'}</b> · ellenállás: <b>${res != null ? fmt(res, 2) + ' hPa/(l/s)' : (vf != null ? `≥ ${DP_RES_MIN_FLOW} l/s fölött` : '–')}</b><br>Álló motornál (offset): ${off}${hint}`;
 }
 function renderGrowth(){
   const g = growth(), el = $('v-growth'), st = regen.st, pr = st.prevRate;
@@ -1010,8 +1068,11 @@ $('btnScan').onclick = async () => {
   const target = parseFloat($('scTarget').value.replace(',','.')), tol = parseFloat($('scTol').value.replace(',','.')) || 0;
   const was = await stopPolling();
   scanning = true; const tb = $('scanTable').tBodies[0]; tb.innerHTML = ''; let hits = 0, ok = 0;
+  if ($('optExt').checked && !extSession) await enterExt();   // regen közben az enterExt kihagyja
+  let lastTp = Date.now();
   for (let d = a; d <= z && scanning && connected; d++) {
     const did = d.toString(16).toUpperCase().padStart(4,'0');
+    if (extSession && Date.now() - lastTp > 2000) { await elm.cmd('3E00', 800); lastTp = Date.now(); }   // a munkamenet életben tartása
     $('scanInfo').textContent = `Lekérdezés: ${did} (${d-a+1}/${z-a+1}) · válaszolt: ${ok} · találat: ${hits}`;
     const r = await readDid(did);
     if (!r.bytes) continue; ok++;
@@ -1033,8 +1094,10 @@ $('btnCon').onclick = async () => {
   const chk = checkCmd(c);
   if (!chk.ok) { conLog('TILTVA: ' + c.slice(0,40) + ' – ' + chk.why + '. Csak olvasó parancs küldhető (AT…, 01/03/07/09/0A, 22, 19, 1003, 3E00).'); return; }
   if (!connected) return;
+  if (/^1003$/i.test(c.replace(/\s+/g,'')) && regenBusy()) { conLog('1003 most nem küldhető: regenerálás folyamatban / forró DPF.'); return; }
   const was = await stopPolling();
   const r = await elm.cmd(c, 4000); conLog(c + ' → ' + r.replace(/\s+/g,' '));
+  if (/^100[13]$/i.test(c.replace(/\s+/g,''))) { extSession = parseHex(r).includes('5003'); extPaused = false; }
   if (was) startPolling();
 };
 
@@ -1096,6 +1159,7 @@ $('btnExport').onclick = async () => {
   out.utolso_ertekek = {...values}; out.nyers_did = {...raws}; out.nyers_obd = {...stdRaw};
   out.ertekek_kora_s = Object.fromEntries(Object.keys(values).map(k => [k, valTs[k] ? Math.round((Date.now() - valTs[k]) / 100) / 10 : null]));
   out.koromnovekedes = growth(); out.regen_allapot = regen.st;
+  out.dp_offset = dpOffset; out.kiterjesztett_munkamenet = {aktiv:extSession, regen_miatt_szunetel:extPaused};
   out.hozzarendeles = mapping; out.hibakodok = out.hibakodok || lastDtc;
   out.osszegzes = summarize(); out.regeneralasi_naplo = regen.log;
   out.did_kereses = [...$('scanTable').tBodies[0].rows].map(r => ({did:r.cells[0].textContent, nyers:r.cells[1].textContent, talalat:r.className === 'hit'}));
@@ -1148,7 +1212,7 @@ const bootP = idb.open().then(migrateV5).then(renderSampleInfo).catch(e => conLo
 renderMap(); renderLog();
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
 else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
-window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, engineState};
+window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, engineState, dpState:() => ({dpOffset, extSession, extPaused})};
 }
 </script>
 </body>

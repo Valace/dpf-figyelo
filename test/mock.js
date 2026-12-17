@@ -12,6 +12,10 @@
     engineOffAt: null,        // s: a motor leáll (fordulat 0), nullázódás nélkül
     latency: 8,               // ms válaszkésleltetés
     pad: null,                // pl. 0xAA: a többkeretes válasz utolsó sorát kitöltő bájtokkal írja ki
+    dp14f5: null,             // null: nincs 14F5 · 'default': alap munkamenetben is válaszol · 'ext': csak 1003 után (alapban 7F 22 31)
+    no7A: false,              // a valódi autóhoz hasonlóan nincs OBD 7A (DPF nyomás) PID
+    dpRun: -5,                // nyomáskülönbség járó motornál, regen nélkül (hPa)
+    dpOff: 0.5,               // nyomáskülönbség álló motornál (érzékelő-offset, hPa)
     gattError: null,          // 'network' | 'bare' → gatt.connect() hibával tér vissza
     requestError: null,       // 'number' | 'cancel' → requestDevice() hibával tér vissza
     writeWithoutResponse: false,  // a Vgate karakterisztika tulajdonságai: write + notify
@@ -42,7 +46,7 @@
     : (/^[0-9a-f]{4}$/i.test(u) ? '0000' + u.toLowerCase() + '-0000-1000-8000-00805f9b34fb' : String(u).toLowerCase());
 
   const mock = window.__mock = {
-    cfg, cmds: [], forbidden: [], t0: null, requestOptions: null, writeFailUntil: 0,
+    cfg, cmds: [], forbidden: [], t0: null, session: 1, sessionTs: 0, requestOptions: null, writeFailUntil: 0,
     t(){ return this.t0 == null ? 0 : (Date.now() - this.t0) / 1000; },
     count(re){ return this.cmds.filter(c => re.test(c)).length; },
     drop(){ device.gatt._remoteDisconnect(); },
@@ -64,7 +68,7 @@
       minutes: done ? 0 : 42,
       sootCalc, sootMeas: done ? 5.3 + (t - cfg.regenEnd) * 0.01 : sootCalc * 1.4,
       tBefore: R ? 625 : off ? 430 : 280, tAfter: R ? 510 : off ? 400 : 255, tSurface: R ? 601 : 259, oil: 92,
-      dp: R ? 75 : -5,
+      dp: off ? cfg.dpOff : R ? 75 : cfg.dpRun,
       rpm: off ? 0 : 1700 + Math.round(Math.sin(t) * 50), speed: off ? 0 : 62
     };
   }
@@ -97,12 +101,13 @@
     '115E': s => u32(s.minutes * 60),
     '178C': () => u16(1024)
   };
-  const DIDS = Object.assign({}, DIDS_COMMON, cfg.family === 'eu5' ? DIDS_EU5 : DIDS_EU6);
+  const DIDS = Object.assign({}, DIDS_COMMON, cfg.family === 'eu5' ? DIDS_EU5 : DIDS_EU6, cfg.dp14f5 ? {'14F5': s => s16(s.dp)} : {});
+  const EXT_ONLY = new Set(cfg.dp14f5 === 'ext' ? ['14F5'] : []);
   const pendingOnce = new Set([cfg.family === 'eu5' ? '178C' : '406C']);   // első kérésre 7F 22 78 (válasz függőben)
 
   /* ---------- OBD mode 01 ---------- */
   const SUPPORTED = ['01','04','05','0B','0C','0D','0F','10','11','1C','1F','20','21','23','2C','2D','31','33','40','42','46','49','5C','5E','60',
-    '62','69','6B','70','73','78','7A','7C','80','83','8B','A0','A6'];
+    '62','69','6B','70','73','78','7A','7C','80','83','8B','A0','A6'].filter(p => !(cfg.no7A && p === '7A'));
   function mask(base){
     let m = 0;
     for (const p of SUPPORTED) { const n = parseInt(p, 16) - base; if (n >= 1 && n <= 32) m |= 1 << (32 - n); }
@@ -184,7 +189,9 @@
 
   const DTC_VAG = [[0x00, 0x13, 0x7A, 0xAF], [0x00, 0x12, 0x34, 0x50], [0x00, 0x45, 0x67, 0x10]];   // 1 aktív (P067300), 2 „teszt nem futott le”
   function ecu(c){
-    const s = sim(), sid = parseInt(c.slice(0, 2), 16);
+    const s = sim(), sid = parseInt(c.slice(0, 2), 16), now = Date.now();
+    if (mock.session === 3 && now - mock.sessionTs > 5000) mock.session = 1;   // S3-időzítő: kérés nélkül 5 s után vissza alapba
+    mock.sessionTs = now;
     switch (c.slice(0, 2)) {
       case '01': { const d = pid01(c.slice(2, 4), s); return d ? frames([0x41, parseInt(c.slice(2, 4), 16), ...d]) : ['NO DATA']; }
       case '03': return frames([0x43, 2, 0x06, 0x73, 0x04, 0x01]);
@@ -197,12 +204,13 @@
       case '22': {
         const did = c.slice(2, 6), f = DIDS[did];
         if (c.length !== 6 || !f) return neg(0x22, 0x31);
+        if (EXT_ONLY.has(did) && mock.session !== 3) return neg(0x22, 0x31);
         if (pendingOnce.delete(did)) return neg(0x22, 0x78);
         return frames([0x62, parseInt(did.slice(0, 2), 16), parseInt(did.slice(2), 16), ...f(s)]);
       }
       case '10':
-        if (c === '1003') return frames([0x50, 0x03, 0x00, 0x32, 0x01, 0xF4]);
-        if (c === '1001') return frames([0x50, 0x01, 0x00, 0x32, 0x01, 0xF4]);
+        if (c === '1003') { mock.session = 3; return frames([0x50, 0x03, 0x00, 0x32, 0x01, 0xF4]); }
+        if (c === '1001') { mock.session = 1; return frames([0x50, 0x01, 0x00, 0x32, 0x01, 0xF4]); }
         return neg(0x10, 0x12);
       case '3E': return frames([0x7E, 0x00]);
       case '19':
