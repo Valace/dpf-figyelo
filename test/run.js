@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* DPF Figyelő – végponttól végpontig teszt szimulált iOS-Vlink adapterrel (mock.js), Playwright-tal.
-   Használat:  node test/run.js [chromium|webkit|all]      (alapértelmezés: chromium)
+   Használat:  node test/run.js [chromium|webkit|all] [forgatókönyvek, pl. fo,eu5]      (alapértelmezés: chromium, mind)
    A WebKit a Bluefy (iOS WKWebView) motorjához áll közelebb.
    Képernyőképek: test/shot-*.png · letöltött exportok: test/<böngésző>-*.csv|json (a .gitignore kizárja őket). */
 const path = require('path'), fs = require('fs'), http = require('http');
@@ -340,7 +340,54 @@ async function nyomas(browser){
   await ctx.close();
 }
 
+/* ---------- 8. A kiterjesztett munkamenet elvész (BLE-szakadás, iOS-felfüggesztés), illetve regen indul közben ---------- */
+const extOpen = async (browser, cfg) => {
+  const o = await open(browser, Object.assign({family: 'eu5', dp14f5: 'ext', no7A: true, dpRun: 12, regenStart: 9999, regenEnd: 99999}, cfg));
+  await o.page.evaluate(() => localStorage.setItem('dpf.optExt', 'true'));
+  await o.page.reload(); await o.page.evaluate(() => window.__dpf && window.__dpf.bootP);
+  check('csatlakozás', await connectOk(o.page), await text(o.page, '#status'));
+  return o;
+};
+const cmdCount = page => page.evaluate(() => window.__mock.cmds.length);
+/* i után új 1003, utána 14F5, az ECU tényleg kiterjesztettben van, és a Δp friss */
+const dpBack = (page, i, ms = 15000) => until(page, i => { const c = window.__mock.cmds.slice(i), k = c.indexOf('1003');
+  return k >= 0 && c.indexOf('2214F5', k) > 0 && window.__mock.session === 3 && window.__dpf.dpState().extSession && window.__dpf.fresh('dp'); }, i, ms);
+const dpInfo = async page => JSON.stringify([await page.evaluate(() => window.__dpf.dpState()), await text(page, '#v-dpInfo')]);
+async function munkamenet(browser){
+  const {ctx, page, errors} = await extOpen(browser, {});
+  await until(page, () => window.__dpf.fresh('dp'));
+  let i = await cmdCount(page); await page.evaluate(() => window.__mock.drop());
+  check('BLE-szakadás után újra 1003 és friss Δp', await dpBack(page, i), await dpInfo(page));
+  i = await cmdCount(page); await page.evaluate(() => window.__mock.failWrites(8000)); await sleep(8000);
+  check('8 s iOS-felfüggesztés után újra 1003 és friss Δp', await dpBack(page, i), await dpInfo(page));
+  await sleep(3000);
+  const n = await page.evaluate(i => window.__mock.cmds.slice(i).filter(c => c === '1003').length, i);
+  check('a helyreállítás egyetlen 1003-mal megy (nincs ismételgetés)', n === 1, n);
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
+}
+async function regenSzakadasban(browser){
+  const {ctx, page, errors} = await extOpen(browser, {regenStart: 12, regenEnd: 26});
+  await until(page, () => window.__dpf.fresh('dp'));
+  await until(page, () => window.__mock.t() > 10.5, null, 15000);
+  const i = await cmdCount(page); await page.evaluate(() => window.__mock.drop());
+  check('szakadás közben indult regen: felismeri', await until(page, () => window.__dpf.regen.active, null, 12000));
+  await until(page, () => window.__mock.t() > 24, null, 15000);
+  const c = await page.evaluate(i => window.__mock.cmds.slice(i), i);
+  check('szakadás közben indult regen: nincs 1003 és 14F5, az ECU alap munkamenetben', !c.includes('1003') && !c.includes('2214F5') && await page.evaluate(() => window.__mock.session === 1), c.filter(x => /^10|14F5/.test(x)).join(' '));
+  check('a kijelzés a regent írja a szünet okának', /Regenerálás.*szünetel/.test(await text(page, '#v-dpInfo')), await text(page, '#v-dpInfo'));
+  check('a regen után újra 1003 és friss Δp', await dpBack(page, i, 20000), await dpInfo(page));
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
+}
+async function regenCsatlakozaskor(browser){
+  const {ctx, page, errors} = await extOpen(browser, {regenStart: 0, regenEnd: 14});
+  const c = await page.evaluate(() => window.__mock.cmds.slice());
+  check('csatlakozás futó regen közben: nem megy ki 1003', !c.includes('1003'), c.filter(x => /^10/.test(x)).join(' '));
+  check('regen után pótolja a DID-próbát, és megvan a Δp', await dpBack(page, 0, 25000), await dpInfo(page));
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
+}
+
 (async () => {
+  const only = (process.argv[3] || '').split(',').filter(Boolean);   // pl. „fo,eu5”: csak ezek a forgatókönyvek
   const which = (process.argv[2] || process.env.BROWSER || 'chromium').toLowerCase();
   const list = which === 'all' ? ['chromium', 'webkit'] : [which];
   const server = await serve(); url = `http://127.0.0.1:${server.address().port}/`;
@@ -352,7 +399,9 @@ async function nyomas(browser){
     catch (e) { scen = 'indítás'; check(`${name} indítása`, false, e.message.split('\n')[0] + ` – telepítés: test/node_modules/.bin/playwright install ${name}`); continue; }
     for (const [fn, label] of [[fo, 'Fő folyamat: csatlakozás, élő adatok, regenerálás, exportok, hibakódok, kereső'], [eu5, 'Régi (EU5) DID-család, hőmérséklet-alapú felismerés'],
       [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)'],
-      [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset']]) {
+      [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset'], [munkamenet, 'Kiterjesztett munkamenet elvesztése és helyreállítása'],
+      [regenSzakadasban, 'BLE-szakadás közben indult regen: nincs munkamenet-váltás'], [regenCsatlakozaskor, 'Csatlakozás futó regen közben, utána pótolt DID-próba']]) {
+      if (only.length && !only.includes(fn.name)) continue;
       scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
       try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }
     }

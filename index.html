@@ -174,7 +174,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v8';
+const VERSION = 'v9';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
@@ -350,7 +350,8 @@ async function probe(force){
   setStatus('Ismert lekérdezések próbálása…');
   /* 1. menet alap munkamenetben, 2. menet (csak a hiányzókra) kiterjesztettben, ha be van kapcsolva és nincs regen.
      Így az "ext" jelzés csak azokon a DID-eken lesz, amelyek tényleg csak 1003 után válaszolnak (regen alatt ezek szünetelnek). */
-  if (extSession && !regenBusy()) { const r = parseHex(await elm.cmd('1001')); extSession = false; conLog('1001 → ' + r); }
+  extProbe = null;
+  if ((extSession || extUnsure) && !regenBusy()) await leaveExt('');
   const todo = [];
   for (const [k, s] of Object.entries(SIGNALS)) {
     const cur = mapping[k];
@@ -360,17 +361,20 @@ async function probe(force){
     if (!await tryCands(k, s, false)) todo.push(k);
   }
   if (todo.some(k => SIGNALS[k].cands.length) && $('optExt').checked) {
-    if (!extSession) await enterExt();
+    const res = extSession ? 'ok' : await enterExt();
     if (extSession) for (const k of todo) await tryCands(k, SIGNALS[k], true);
+    else if (res === 'wait') extProbe = todo;   // regen / ismeretlen hőmérséklet: a 2. menetet az extGuard pótolja, amint szabad
   }
-  if (extSession && !needExt()) { const r = parseHex(await elm.cmd('1001')); extSession = false; conLog('Kiterjesztett munkamenet nem kell (egy DID sem igényli) – 1001 → ' + r); }
+  if (extSession && !needExt()) await leaveExt('Kiterjesztett munkamenet nem kell (egy DID sem igényli)');
   store.set('mapping', mapping); renderMap();
   const found = Object.keys(mapping).length;
   setStatus(`Kapcsolódva. ${found}/${Object.keys(SIGNALS).length} jel elérhető.`);
 }
 /* Regenerálás közben (vagy forró DPF / szünetelő regen mellett) nem váltunk munkamenetet: nem tudni, megzavarná-e a regent.
-   A már futó kiterjesztett munkamenetből ilyenkor 1001-gyel visszalépünk, a regen után újra belépünk (extPaused). */
-let extPaused = false;
+   A már futó kiterjesztett munkamenetből ilyenkor 1001-gyel visszalépünk, a regen után újra belépünk.
+   A munkamenet magától is elveszhet (BLE-szakadás, iOS-felfüggesztés: az ECU 5 s kérés nélkül alapba áll) – az extGuard ezt is helyreállítja.
+   extPaused: regen miatt szünetel · extUnsure: szakadás után nem tudni, az ECU melyik munkamenetben van · extProbe: az elmaradt 2. DID-próba jelei */
+let extPaused = false, extUnsure = false, extProbe = null, extFails = 0, extNext = 0;
 const needExt = () => Object.values(mapping).some(m => m.ext);
 function regenBusy(){ const t = tIn(); return !!(regen.active || regen.pending || (t != null && t >= RG.REARM)); }
 async function tryCands(k, s, ext){
@@ -382,13 +386,47 @@ async function tryCands(k, s, ext){
   }
   return false;
 }
+/* Újrapróbálás: az első hiba után azonnal, utána 10, 20, 40… s (legfeljebb 5 perc) */
+function extFail(){ extFails++; extNext = Date.now() + (extFails < 2 ? 0 : Math.min(300000, 10000 * 2 ** (extFails - 2))); }
+async function leaveExt(why){
+  const r = parseHex(await elm.cmd('1001')); extSession = false; extUnsure = false; conLog((why ? why + ' – ' : '') + '1001 → ' + r);
+}
+/* DPF-hőmérséklet újraolvasása közvetlenül a munkamenet-váltás előtt. A korábbi (akár néhány mp-es, szakadás előtti) érték nem elég:
+   egy közben indult regent nem vennénk észre. */
+async function readTempNow(){
+  for (const k of T_IN_KEYS()) delete valTs[k];
+  const m = mapping.tBefore;
+  if (m) { const r = await readDid(m.did); const v = r.bytes ? decode(r.bytes, m.dec, m.factor, m.offset) : NaN; if (Number.isFinite(v)) setValue('tBefore', v); return tIn() != null; }
+  const pids = supported.length ? tempPids() : ['7C','78'];
+  for (const p of pids) await readStd(p);
+  return tIn() != null || !supported.length || !pids.length;   // ha az autó nem ad DPF-hőmérsékletet, nincs mire várni
+}
+/* 'ok' = belépett · 'wait' = most nem szabad (regen / forró DPF / ismeretlen hőmérséklet) · 'fail' = az ECU elutasította */
 async function enterExt(){
-  if (regenBusy()) { if (!extPaused) conLog('1003 kihagyva: regenerálás folyamatban / forró DPF – utána lépek be'); extPaused = true; return; }
-  const r = parseHex(await elm.cmd('1003')); extSession = r.includes('5003'); extPaused = false; conLog('1003 → ' + r);
+  const known = await readTempNow();
+  if (regenBusy()) {
+    if (extUnsure) await leaveExt('Regenerálás: vissza alap munkamenetbe');
+    if (!extPaused) conLog('1003 kihagyva: regenerálás folyamatban / forró DPF – utána lépek be');
+    extPaused = true; return 'wait';
+  }
+  if (!known) { extNext = Date.now() + 5000; conLog('1003 kihagyva: nincs friss DPF-hőmérséklet – később újrapróbálom'); return 'wait'; }
+  const r = parseHex(await elm.cmd('1003')); extSession = r.includes('5003'); extPaused = false; extUnsure = false; conLog('1003 → ' + r);
+  if (extSession) return 'ok';
+  extFail(); return 'fail';
 }
 async function extGuard(){
-  if (extSession && regenBusy()) { const r = parseHex(await elm.cmd('1001')); extSession = false; extPaused = true; conLog('Regenerálás: vissza alap munkamenetbe (1001 → ' + r + ')'); }
-  else if (extPaused && !extSession && !regenBusy() && $('optExt').checked && needExt()) await enterExt();
+  if (regenBusy()) {
+    if (extSession || extUnsure) await leaveExt('Regenerálás: vissza alap munkamenetbe');
+    if (needExt() || extProbe) extPaused = true;
+    return;
+  }
+  if (!extSession && $('optExt').checked && (needExt() || extProbe) && Date.now() >= extNext) await enterExt();
+  if (extSession && extProbe) {
+    const todo = extProbe; extProbe = null;
+    for (const k of todo) if (!mapping[k]) await tryCands(k, SIGNALS[k], true);
+    if (!needExt()) await leaveExt('Kiterjesztett munkamenet nem kell (egy DID sem igényli)');
+    store.set('mapping', mapping); renderMap();
+  }
 }
 
 /* ---------- Kapcsolódás ---------- */
@@ -445,14 +483,14 @@ let lastReinit = 0, didFailCycles = 0;
 async function reinit(why){
   if (Date.now() - lastReinit < 30000) return false;
   lastReinit = Date.now(); conLog('Adapter újrainicializálása: ' + why);
-  const wasExt = extSession; extSession = false;
-  try { await initElm(); if (wasExt) await enterExt(); } catch (e) { conLog('újrainicializálás hiba: ' + errStr(e)); }
+  if (extSession) extUnsure = true; extSession = false;   // a visszalépést az extGuard intézi, friss hőmérséklet birtokában
+  try { await initElm(); } catch (e) { conLog('újrainicializálás hiba: ' + errStr(e)); }
   elm.alert = null; didFailCycles = 0;
   setStatus('Adapter újrainicializálva (' + why + ').');
   return true;
 }
 async function onDisconnect(){
-  connected = false; polling = false; extSession = false; setConnectedUi(false);
+  connected = false; polling = false; if (extSession) extUnsure = true; extSession = false; extNext = 0; setConnectedUi(false);
   setBanner('off', 'Nincs kapcsolat');
   regen.persist();   // a futó regenerálás állapota megmarad; a következő friss adat dönt
   if (manualDisconnect) { manualDisconnect = false; setStatus('Kapcsolat bontva.'); return; }
@@ -509,14 +547,15 @@ async function pollLoop(){
       if (elm.alert) await reinit('adapter-jelzés: ' + elm.alert);
       await extGuard();
       if (extSession) await elm.cmd('3E00', 800);
-      let tried = 0, ok = 0;
+      let tried = 0, ok = 0, extLost = false;
       for (const [k, m] of Object.entries(mapping)) {
         if (!SIGNALS[k].fast && cycle % 10 !== 0) continue;
         if (m.ext && !extSession) continue;   // csak kiterjesztett munkamenetben válaszol (regen alatt szünetel)
         const r = await readDid(m.did); tried++;
-        if (r.bytes) { const v = decode(r.bytes, m.dec, m.factor, m.offset); raws[k] = r.raw; if (Number.isFinite(v)) { setValue(k, v); ok++; } }
-        else raws[k] = r.err;
+        if (r.bytes) { const v = decode(r.bytes, m.dec, m.factor, m.offset); raws[k] = r.raw; if (Number.isFinite(v)) { setValue(k, v); ok++; } if (m.ext) extFails = 0; }
+        else { raws[k] = r.err; if (m.ext && r.nrc) extLost = true; }
       }
+      if (extLost) { extSession = false; extFail(); conLog('A kiterjesztett munkamenet elveszett (az ECU elutasította a DID-et) – újra belépek'); }
       didFailCycles = tried && !ok ? didFailCycles + 1 : 0;
       // Motorállapot-bizonyíték ebben a ciklusban: fordulat-érték, vagy 010C ÉS 010D is NO DATA (az ECU él, de nem jár a motor / gyújtás le).
       // Időtúllépés / BLE-hiba = ismeretlen (null) – az adathiány nem jelent motorleállást.
@@ -967,7 +1006,8 @@ function renderDp(){
   let hint = '';
   if (!mapping.dp && connected) hint = $('optExt').checked ? '<br><span class="note">A 14F5 nem válaszolt. Próbáld a DID-keresővel (14F0–14FF).</span>'
     : '<br><span class="note">A 14F5 alap munkamenetben nem válaszolt: kapcsold be a kiterjesztett munkamenetet (Beállítások), majd „Újrapróbálás (auto)”.</span>';
-  else if (mapping.dp && mapping.dp.ext && !extSession) hint = '<br><span class="note">Regenerálás alatt szünetel (kiterjesztett munkamenet nélkül nem olvasható).</span>';
+  else if (mapping.dp && mapping.dp.ext && !extSession) hint = `<br><span class="note">${regenBusy() ? 'Regenerálás / forró DPF alatt szünetel (kiterjesztett munkamenet nélkül nem olvasható).'
+    : !connected ? 'Nincs kapcsolat.' : $('optExt').checked ? 'A kiterjesztett munkamenet megszakadt, helyreállítás…' : 'Kapcsold be a kiterjesztett munkamenetet (Beállítások).'}</span>`;
   el.innerHTML = `Térfogatáram: <b>${vf != null ? fmt(vf, 0) + ' l/s' : '–'}</b> · ellenállás: <b>${res != null ? fmt(res, 2) + ' hPa/(l/s)' : (vf != null ? `≥ ${DP_RES_MIN_FLOW} l/s fölött` : '–')}</b><br>Álló motornál (offset): ${off}${hint}`;
 }
 function renderGrowth(){
