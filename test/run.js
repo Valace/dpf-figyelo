@@ -103,7 +103,7 @@ async function fo(browser){
   check('hamu: 102,40 g', (await text(page, '#v-ash')).includes('102,40'), await text(page, '#v-ash'));
   check('km-óra: 350 123 km', /350\s123/.test(await text(page, '#v-odo')), await text(page, '#v-odo'));
   check('mért/számított arány: 1,40', (await text(page, '#v-ratio')).includes('1,40'), await text(page, '#v-ratio'));
-  check('nyomáskülönbség az OBD 7A-ból: −5,0 hPa (többkeretes válasz)', /[-−]5,0/.test(await text(page, '#v-dp')), await text(page, '#v-dp'));
+  check('nyomáskülönbség az OBD 7A-ból: −5,0 hPa (többkeretes válasz)', await until(page, () => /[-−]5,0/.test(document.getElementById('v-dp').textContent), null, 4000), await text(page, '#v-dp'));
   const std = await text(page, '#stdTable');
   check('szabványos OBD-tábla (MAF, töltőnyomás, DPF-hőm.)', std.includes('Légtömeg (MAF)') && std.includes('Töltőnyomás') && std.includes('DPF bemenet hőm.'), std.slice(0, 200));
   check('banner: Normál üzem', (await text(page, '#banner')) === 'Normál üzem', await text(page, '#banner'));
@@ -386,6 +386,85 @@ async function regenCsatlakozaskor(browser){
   await readOnlyChecks(page); noErrors(errors); await ctx.close();
 }
 
+/* ---------- 9. Teljes átvilágítás ---------- */
+const svCfg = {family: 'eu5', survey: true, parked: true, no7A: true, dp14f5: 'ext', regenStart: 9999, regenEnd: 99999};
+const svDone = (page, ms = 40000) => until(page, () => window.__dpf.surveys().length > 0 && !document.getElementById('btnSurvey').disabled, null, ms);
+const svLast = page => page.evaluate(() => window.__dpf.surveys()[0]);
+const onEngine = page => page.evaluate(() => window.__mock.elm.sh === '7E0' && window.__mock.elm.cra === '7E8');
+async function svStart(browser, cfg){
+  const o = await open(browser, Object.assign({}, svCfg, cfg));
+  check('csatlakozás', await connectOk(o.page), await text(o.page, '#status'));
+  await until(o.page, () => window.__dpf.fresh('sootCalc'));
+  await tab(o.page, 'log'); return o;
+}
+async function atvilagitas(browser){
+  const {ctx, page, errors} = await svStart(browser, {});
+  await page.click('#btnSurvey');
+  check('átvilágítás közben az Export és a Konzol tiltva', await page.evaluate(() => ['btnExport', 'btnCon', 'btnScan'].every(i => document.getElementById(i).disabled)));
+  check('lefut', await svDone(page), await text(page, '#svInfo'));
+  const r = await svLast(page), by = src => r.tetelek.find(t => t.src === src) || {};
+  check('állapot: kész', r.allapot === 'kész', r.allapot);
+  check('AdBlue 47,8% (OBD 85)', Math.abs(by('OBD 85').v - 47.84) < 0.1, JSON.stringify(by('OBD 85')));
+  check('lambda 2,69 a 4F skálájával', Math.abs(by('OBD 34/4F').v - 2.689) < 0.01, JSON.stringify(by('OBD 34/4F')));
+  check('önellenőrzés: DPF, kipufogó-szenzor, NOx/SCR nem futott le', by('OBD 41').t === 'nem futott le: DPF, kipufogó-szenzor, NOx/SCR', by('OBD 41').t);
+  check('hamuhatár 110 g, kiterjesztett munkamenetből', by('1793').v === 110 && by('1793').ses === '1003', JSON.stringify(by('1793')));
+  check('hamu 102,5 g, alap munkamenetből', by('178C').v === 102.5 && !by('178C').ses, JSON.stringify(by('178C')));
+  check('összegzés: hamu a határ 93%-án', /102,5 g.*110,0 g.*93%/.test(await text(page, '#svOut')), (await text(page, '#svOut')).slice(0, 300));
+  check('3. porlasztó 1,80 mg/löket', Math.abs(by('1100').v - 1.8) < 1e-9, JSON.stringify(by('1100')));
+  check('a porlasztók sorrendje 1–4', r.tetelek.filter(t => /henger eltérése/.test(t.n)).map(t => t.n[0]).join('') === '1234');
+  check('hihetetlen érték (65 bar) nem számít találatnak, de a nyers válasz látszik', by('1057').ok === false && by('1057').raw === 'FDE8', JSON.stringify(by('1057')));
+  check('nem támogatott DID: nincs válasz', by('162D').ok === false && !by('162D').raw, JSON.stringify(by('162D')));
+  check('műszerfal: km-óra 346100', by('2203').v === 346100, JSON.stringify(by('2203')));
+  check('néma vezérlők (710, 746) megjegyzésként', ['710', '746'].every(m => r.megjegyzes.some(x => x.includes('(' + m + ')'))), JSON.stringify(r.megjegyzes));
+  const oth = await page.evaluate(() => window.__mock.other);
+  check('más vezérlőnek csak 22-es olvasás ment, és csak 714/710/746', oth.length > 0 && oth.every(c => /^7(14|10|46):22/.test(c)), JSON.stringify(oth));
+  check('utána a motorvezérlő címe és az élő olvasás visszaáll', await until(page, () => window.__mock.elm.sh === '7E0' && window.__mock.elm.cra === '7E8' && window.__dpf.fresh('sootCalc') && window.__dpf.fresh('rpm')), await text(page, '#status'));
+  await sleep(1500);
+  check('alap munkamenet az átvilágítás után (a beállítás ki van kapcsolva)', await page.evaluate(() => window.__mock.session === 1 && !window.__dpf.dpState().extSession));
+  await shot(page, 'atvilagitas');
+  const ex = JSON.parse((await download(page, '#btnExport')).text);
+  check('az export tartalmazza az átvilágítást', ex.atvilagitas?.length === 1 && ex.atvilagitas[0].tetelek.length === r.tetelek.length);
+  await page.reload();
+  check('újratöltés után is látszik az eredmény', /110,0 g-os határhoz/.test(await text(page, '#svOut')));
+  noErrors(errors); await ctx.close();
+}
+async function atvilagitasHibak(browser){
+  { const {ctx, page, errors} = await svStart(browser, {parked: false});
+    await page.click('#btnSurvey'); await svDone(page);
+    const r = await svLast(page), c = await page.evaluate(() => window.__mock.cmds);
+    check('mozgó autónál nem indul', /az autó mozog/.test(r.allapot) && r.tetelek.length === 0 && !c.includes('1003') && !c.includes('ATSH714'), r.allapot);
+    check('élő olvasás folytatódik', await until(page, () => window.__dpf.fresh('rpm')));
+    await readOnlyChecks(page); noErrors(errors); await ctx.close(); }
+  { const {ctx, page, errors} = await svStart(browser, {});
+    await page.click('#btnSurvey');
+    check('eljut a műszerfalig', await until(page, () => window.__mock.elm.sh === '714', null, 30000));
+    await page.evaluate(() => window.__mock.drop());
+    check('szakadás más vezérlőn: megszakad, részeredmény megmarad', await svDone(page) && /megszakadt/.test((await svLast(page)).allapot) && (await svLast(page)).tetelek.length > 5, (await svLast(page))?.allapot);
+    check('újracsatlakozás után a motorvezérlőt olvassa', await statusIs(page, /Újra kapcsolódva/, 15000) && await onEngine(page) && await until(page, n => window.__mock.cmds.lastIndexOf('010C') > n, await cmdCount(page)), await text(page, '#status'));
+    await ctx.close(); }
+  { const {ctx, page, errors} = await svStart(browser, {});
+    await page.click('#btnSurvey');
+    await until(page, () => window.__mock.elm.sh === '714', null, 30000);
+    await page.evaluate(() => { window.__i = window.__mock.cmds.length; window.__mock.failWrites(6000); });
+    await svDone(page); await sleep(6000);
+    check('iOS-felfüggesztés más vezérlőn: a cím helyreáll, mielőtt motoradatot olvasna', await until(page, () => window.__dpf.fresh('rpm'), null, 15000) && await onEngine(page));
+    const oth = await page.evaluate(() => window.__mock.other.filter(c => !/:22/.test(c)));
+    check('rossz címre nem ment motorlekérdezés', oth.length === 0, JSON.stringify(oth));
+    noErrors(errors); await ctx.close(); }
+}
+async function atvilagitasRegen(browser){
+  const {ctx, page, errors} = await svStart(browser, {regenStart: 0, regenEnd: 9999});
+  await until(page, () => window.__dpf.regen.active);
+  await page.click('#btnSurvey'); check('regen közben is lefut', await svDone(page));
+  const r = await svLast(page), c = await page.evaluate(() => window.__mock.cmds);
+  check('regen közben nincs 1003, és más vezérlőt sem kérdez', !c.includes('1003') && !c.includes('ATSH714'), c.filter(x => /^10|ATSH/.test(x)).join(' '));
+  check('jelzi, mit hagyott ki', r.megjegyzes.length === 2 && r.tetelek.some(t => t.err === 'kihagyva (regen)'), JSON.stringify(r.megjegyzes));
+  check('a regen követése nem szakad meg', await until(page, () => window.__dpf.regen.active && window.__dpf.fresh('tBefore')));
+  await tab(page, 'log'); await page.click('#btnSurvey'); await sleep(300); await page.click('#btnSurveyStop');
+  check('Leállítás gomb', await until(page, () => /leállítva/.test(window.__dpf.surveys()[0].allapot), null, 8000), (await svLast(page)).allapot);
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
+}
+
 (async () => {
   const only = (process.argv[3] || '').split(',').filter(Boolean);   // pl. „fo,eu5”: csak ezek a forgatókönyvek
   const which = (process.argv[2] || process.env.BROWSER || 'chromium').toLowerCase();
@@ -400,7 +479,8 @@ async function regenCsatlakozaskor(browser){
     for (const [fn, label] of [[fo, 'Fő folyamat: csatlakozás, élő adatok, regenerálás, exportok, hibakódok, kereső'], [eu5, 'Régi (EU5) DID-család, hőmérséklet-alapú felismerés'],
       [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)'],
       [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset'], [munkamenet, 'Kiterjesztett munkamenet elvesztése és helyreállítása'],
-      [regenSzakadasban, 'BLE-szakadás közben indult regen: nincs munkamenet-váltás'], [regenCsatlakozaskor, 'Csatlakozás futó regen közben, utána pótolt DID-próba']]) {
+      [regenSzakadasban, 'BLE-szakadás közben indult regen: nincs munkamenet-váltás'], [regenCsatlakozaskor, 'Csatlakozás futó regen közben, utána pótolt DID-próba'],
+      [atvilagitas, 'Teljes átvilágítás'], [atvilagitasHibak, 'Átvilágítás: mozgó autó, szakadás, felfüggesztés'], [atvilagitasRegen, 'Átvilágítás regen közben, leállítás']]) {
       if (only.length && !only.includes(fn.name)) continue;
       scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
       try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }

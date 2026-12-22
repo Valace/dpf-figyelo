@@ -34,7 +34,8 @@ node test/run.js all        # mindkettő (~4 perc)
 6. Kitöltő bájtok: a többkeretes válaszok a hossz-fejléc szerint vágódnak (VAG DTC, OBD 7A, parseHex-egységpróbák a valódi IOS-Vlink 0x55-ös kitöltésével).
 7. Nyomáskülönbség: 14F5 kiterjesztett munkamenetből, térfogatáram és ellenállás, regen alatt visszalépés alapba (1001) és se 1003, se 14F5, regen után újra belépés, álló motoros offset.
 8. Munkamenet-vesztés: BLE-szakadás és iOS-felfüggesztés után a kiterjesztett munkamenet és a Δp helyreáll; szakadás közben indult vagy csatlakozáskor már futó regen alatt nem megy ki 1003.
+9. Teljes átvilágítás: OBD- és DID-értékek, hihetetlen és hiányzó válasz, más vezérlők (csak 22-es olvasás), mozgó autó, szakadás / felfüggesztés idegen címen (a motorvezérlő címe visszaáll), regen közben nincs 1003 és címváltás.
 
-Külön is futtathatók, párhuzamosan: `node test/run.js webkit nyomas,munkamenet` (nevek: fo, eu5, megszakadas, motorleallas, hibak, kitoltes, nyomas, munkamenet, regenSzakadasban, regenCsatlakozaskor).
+Külön is futtathatók, párhuzamosan: `node test/run.js webkit nyomas,munkamenet` (nevek: fo, eu5, megszakadas, motorleallas, hibak, kitoltes, nyomas, munkamenet, regenSzakadasban, regenCsatlakozaskor, atvilagitas, atvilagitasHibak, atvilagitasRegen).
 
 A ⚠ figyelmeztetések ismert kockázatok, nem buktatják a tesztet. Képernyőképeket (`shot-*.png`) és exportokat (`*.csv`, `*.json`) ír a `test/` mappába – ezeket a `.gitignore` kizárja, ne commitold.

@@ -93,6 +93,11 @@ label.chk input{width:22px;min-height:22px}
   </div>
   <h2>Regenerálások</h2>
   <div class="scroll"><table id="logTable"><thead><tr><th>Kezdés</th><th>Állapot</th><th>Időtartam</th><th>Intervallum<div class="note" style="font-size:11px;font-weight:400">növ. m./sz.</div></th><th>Korom előtte → után (sz./m.)</th><th>Max °C</th></tr></thead><tbody></tbody></table></div>
+  <h2>Teljes átvilágítás</h2>
+  <p class="note">Álló autónál, járó meleg motorral végigpróbálja az összes ismert lekérdezést (motor, DPF, porlasztók, turbó, olaj, AdBlue, műszerfal, akku, klíma), és megmutatja, mi olvasható ki ebből az autóból. Csak olvas, kb. 1 perc. Közben ne indulj el; ha az autó elindul, magától leáll. Az eredmény bekerül a teljes exportba.</p>
+  <div class="row"><button id="btnSurvey" class="pri">Átvilágítás indítása</button><button id="btnSurveyStop" disabled>Leállítás</button></div>
+  <p class="note" id="svInfo"></p>
+  <div id="svOut"></div>
   <h2>Diagnosztika</h2>
   <div class="row"><button id="btnDtc">Hibakódok olvasása</button><button id="btnExport" class="pri">Teljes export elemzéshez</button></div>
   <p class="note">A teljes export egy JSON fájl: adapter- és autóadatok, minden támogatott OBD-érték friss kiolvasása, hibakódok (OBD és VAG), regenerálási napló, összes mérési minta, DID-keresés eredménye és konzolnapló. Ezt küldd el elemzésre. Kapcsolat nélkül is működik (akkor csak a tárolt adatokkal).</p>
@@ -174,7 +179,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v9';
+const VERSION = 'v10';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
@@ -465,6 +470,13 @@ async function connect(){
   } catch (e) { const raw = errStr(e); setStatus('Hiba (' + step + '): ' + btFriendly(e)); conLog('HIBA (' + step + '): ' + raw + ' [' + typeof e + (e && e.name ? ', ' + e.name : '') + ']'); }
   finally { connecting = false; $('btnConnect').disabled = false; }
 }
+/* Más vezérlő (műszerfal, gateway, klíma) olvasása után vissza a motorvezérlőre. Amíg ez nem sikerült, a lekérdezési ciklus nem indul:
+   rossz címen a 010C/010D is „NO DATA” lenne, amit a felismerés motorleállásnak venne. */
+let hdrDirty = false;
+async function resetHdr(){
+  for (const c of ['ATSH7E0','ATCRA7E8']) { const r = await elm.cmd(c, 2000); if (!/OK/.test(r)) throw new Error('a motorvezérlő címe nem állítható vissza (' + c + ' → ' + r + ')'); }
+  hdrDirty = false;
+}
 async function initElm(){
   setStatus('ELM327 inicializálása…');
   const cmds = [['ATZ',4000],['ATE0'],['ATL0'],['ATS0'],['ATH0'],['ATSP6'],['ATAT1'],['ATSH7E0'],['ATCRA7E8']];
@@ -473,13 +485,13 @@ async function initElm(){
     if (c === 'ATCRA7E8' && r === 'TIMEOUT') { conLog(c + ' → TIMEOUT, újrapróbálás'); r = await elm.cmd(c, 2000); }
     conLog(c + ' → ' + r.replace(/\s+/g,' '));
   }
-  elm.alert = null;
+  hdrDirty = false; elm.alert = null;
   const r = await elm.cmd('0100', 4000); conLog('0100 → ' + r.replace(/\s+/g,' '));
   elm.alert = null;
   if (!parseHex(r).includes('4100')) setStatus('Az autó nem válaszol – gyújtás ráadva? Próbálom tovább…');
 }
 /* Adapter-újraindulás utáni helyreállítás (fejléc elveszett → a 22-es DID-ek csendben hibáznak) */
-let lastReinit = 0, didFailCycles = 0;
+let lastReinit = 0, didFailCycles = 0, connGen = 0;
 async function reinit(why){
   if (Date.now() - lastReinit < 30000) return false;
   lastReinit = Date.now(); conLog('Adapter újrainicializálása: ' + why);
@@ -490,6 +502,7 @@ async function reinit(why){
   return true;
 }
 async function onDisconnect(){
+  connGen++;
   connected = false; polling = false; if (extSession) extUnsure = true; extSession = false; extNext = 0; setConnectedUi(false);
   setBanner('off', 'Nincs kapcsolat');
   regen.persist();   // a futó regenerálás állapota megmarad; a következő friss adat dönt
@@ -545,6 +558,7 @@ async function pollLoop(){
     const t0 = Date.now();
     try {
       if (elm.alert) await reinit('adapter-jelzés: ' + elm.alert);
+      if (hdrDirty) await resetHdr();
       await extGuard();
       if (extSession) await elm.cmd('3E00', 800);
       let tried = 0, ok = 0, extLost = false;
@@ -1203,6 +1217,7 @@ $('btnExport').onclick = async () => {
   out.hozzarendeles = mapping; out.hibakodok = out.hibakodok || lastDtc;
   out.osszegzes = summarize(); out.regeneralasi_naplo = regen.log;
   out.did_kereses = [...$('scanTable').tBodies[0].rows].map(r => ({did:r.cells[0].textContent, nyers:r.cells[1].textContent, talalat:r.className === 'hit'}));
+  out.atvilagitas = surveys;
   out.konzol = $('conLog').textContent;
   out.mintak = (await idb.all()).sort((x, y) => x.ts - y.ts);
   b.textContent = old; b.disabled = false;
@@ -1239,6 +1254,179 @@ async function migrateV5(){
   store.set('v5migrated', true);
 }
 
+/* ---------- Teljes átvilágítás ----------
+   Egyszeri felmérés: mely lekérdezésekre válaszol ez az autó. Forrás: OBDb (több VAG-modell), t6forum, SAE J1979; ezen az autón a legtöbb nincs igazolva,
+   ezért a nyers válasz mindig látszik, és a hihető tartományon kívüli érték nem számít találatnak.
+   Tétel: [csoport, név, DID, dekóder, szorzó, eltolás, egység, min, max, megjegyzés?] */
+const SV_ENGINE = [
+  ['DPF','Hamuhatár','1793','s16',0.01,0,'g',20,327],
+  ['DPF','Hamu (számított)','178C','u16',0.1,0,'g',0,400],
+  ['DPF','Hamu térfogata','1153','s16',0.01,0,'l',0,10],
+  ['DPF','Nyomáskülönbség','14F5','s16',1,0,'hPa',-50,1000],
+  ['DPF','Nyomáskülönbség, 2. változat','10F3','s16',1,0,'nyers',-32768,32767],
+  ['DPF','Nyomásérzékelő nyers értéke','162F','s16',1,0,'nyers',-32768,32767],
+  ['DPF','Nyomáskülönbség dinamikus offsetje','15B8','s16',1,0,'nyers',-32768,32767,'egyes motoroknál olajszint'],
+  ['DPF','Regenerálás tiltása (állapotkód)','11C1','u8',1,0,'kód',0,255],
+  ['DPF','Regenerálási kérés (állapotkód)','115B','u8',1,0,'kód',0,255],
+  ['DPF','Üzemanyag a regen óta','115A','s16',0.01,0,'l',0,327],
+  ['DPF','DPF felületi hőmérséklete','1044','k10',1,0,'°C',-40,1100],
+  ['Porlasztók','1. henger eltérése','10FF','s16',0.01,0,'mg/löket',-20,20],
+  ['Porlasztók','2. henger eltérése','1105','s16',0.01,0,'mg/löket',-20,20],
+  ['Porlasztók','3. henger eltérése','1100','s16',0.01,0,'mg/löket',-20,20],
+  ['Porlasztók','4. henger eltérése','1104','s16',0.01,0,'mg/löket',-20,20],
+  ['Porlasztók','Átlagos befecskendezett mennyiség','1139','s16',0.01,0,'mg/löket',0,120],
+  ['Turbó','Töltőnyomás (absz.)','1057','u16',0.001,0,'bar',0.5,4],
+  ['Turbó','Tényleges töltőnyomás','11F0','u16',1/128,0,'kPa',50,400],
+  ['Turbó','Kért töltőnyomás','1149','s16',1,0,'nyers',-32768,32767],
+  ['Turbó','Szabályzó visszajelzése','11CC','s16',0.01,0,'%',-110,110],
+  ['Turbó','Állító vezérlése','112C','s16',0.01,0,'%',-110,110],
+  ['Turbó','Levegő az intercooler után','1628','k10',1,0,'°C',-40,200],
+  ['Üzemanyag','Nagynyomás-eltérés','121F','s16',1,0,'nyers',-32768,32767],
+  ['Üzemanyag','Kisnyomás','11C8','u16',0.1,0,'kPa',0,1500],
+  ['Üzemanyag','Gázolaj hőmérséklete','162D','k10',1,0,'°C',-40,150],
+  ['Üzemanyag','Tankszint','100C','u16',0.01,0,'l',0,90],
+  ['Olaj','Szint, utolsó mérés','123C','u16',0.004,0,'mm',0,262],
+  ['Olaj','Maximális szint','11C4','u16',0.004,0,'mm',0,262,'az egység bizonytalan'],
+  ['Olaj','Minimális szint','11C5','u16',0.004,0,'mm',0,262,'az egység bizonytalan'],
+  ['EGR, indítás, SCR','EGR-szelep állása','F469','s8_1',1,0,'%',-100,100],
+  ['EGR, indítás, SCR','Nagynyomású EGR vezérlése','1334','s16',0.01,0,'%',-110,110],
+  ['EGR, indítás, SCR','Kisnyomású EGR állása','17F4','u16',-25/2048,100,'%',-5,105],
+  ['EGR, indítás, SCR','Hűtővíz indításkor','1291','k10',1,0,'°C',-40,130],
+  ['EGR, indítás, SCR','Izzítás ideje','111F','s16',0.1,0,'s',0,60,'a skála bizonytalan'],
+  ['EGR, indítás, SCR','SCR-katalizátor km-e','519E','u16',10,0,'km',0,655350],
+  ['EGR, indítás, SCR','SCR-csere km-állása','4F41','u32',1,0,'km',0,2e6]
+];
+/* Más vezérlők: [név, kérés, válasz, tételek]. Az ABS, a légzsák és a kormány szándékosan nincs benne. */
+const SV_MODULES = [
+  ['Műszerfal','714','77E',[['Km-óra','2203','u24',1,0,'km',1,2e6],['Tankszint','2206','u8',1,0,'l',0,90],['Hatótáv','2294','u16',1,0,'km',0,2000],
+    ['Olaj hőterhelése','224B','u16',1,0,'km',0,65535],['Átlagfogyasztás','2299','u16',0.1,0,'l/100 km',0,40]]],
+  ['Gateway (akku)','710','77A',[['Akku feszültsége','2A07','u16',0.001,4,'V',6,18],['Akku töltöttsége','2A0C','u8',1,0,'%',0,100],['Akku hőmérséklete','2A0B','u8',1,-40,'°C',-40,90],
+    ['Akku belső ellenállása','2A0E','u8',0.2,0,'nyers',0,51]]],
+  ['Klíma','746','7B0',[['Hűtőközeg nyomása','2605','u8',0.2,0,'bar',0,51],['Kompresszor fordulata','2603','u8',100,0,'1/min',0,12000],['Utastér hőmérséklete','2613','s16',0.1,0,'°C',-40,90]]]
+];
+const SV_DEC = {...DECODERS, s8_1:b => b.length < 2 ? NaN : (b[1] << 24) >> 24};
+const rawHex = b => b.map(x => x.toString(16).toUpperCase().padStart(2,'0')).join('');
+let surveys = store.get('surveys', []), surveying = false, svStop = false;
+
+/* Szabványos OBD-adatok, amelyeket az élő nézet nem mutat: {csoport, nev, ertek, egyseg, nyers} */
+async function surveyStd(add, guard){
+  const g = 'Szabványos OBD', rd = async p => { await guard(); return supported.includes(p) ? await readPid(p) : null; };
+  const b85 = await rd('85'); if (b85) add({g, n:'AdBlue-szint', src:'OBD 85', raw:rawHex(b85), v:bit(b85[0],2) && b85.length > 5 ? b85[5]/2.55 : null, u:'%'});
+  const b34 = await rd('34'), b4f = await rd('4F'), b10 = await rd('10');
+  let lam = null;
+  if (b34 && b34.length >= 2) {   // J1979: ha a 4F első bájtja nem 0, az a lambda felső határa (a szokásos 2 helyett)
+    lam = u16(b34,0) / 65535 * (b4f && b4f[0] ? b4f[0] : 2);
+    add({g, n:'Lambda', src:'OBD 34/4F', raw:rawHex(b34) + (b4f ? ' / ' + rawHex(b4f) : ''), v:lam, u:'', ok:lam >= 0.7});
+  }
+  if (b10 && b10.length >= 2 && lam >= 0.7 && lam < 15) add({g, n:'Pillanatnyi fogyasztás (számított)', src:'OBD 10 + 34', raw:rawHex(b10), v:u16(b10,0)/100 / (lam * 14.5) / 835 * 3600, u:'l/h'});
+  const b77 = await rd('77'); if (b77) ['1. ág, 1. szenzor','1. ág, 2. szenzor'].forEach((n, i) => { if (bit(b77[0],i) && b77[i+1] != null) add({g, n:'Töltőlevegő – ' + n, src:'OBD 77', raw:rawHex(b77), v:b77[i+1]-40, u:'°C'}); });
+  for (const [p, n] of [['01','Önellenőrzések a hibakódtörlés óta'],['41','Önellenőrzések ezen az úton']]) {
+    const b = await rd(p); if (!b || b.length < 4) continue;
+    const T = bit(b[1],3) ? [[7,'EGR'],[6,'DPF'],[5,'kipufogó-szenzor'],[3,'töltőnyomás'],[1,'NOx/SCR'],[0,'NMHC-katalizátor']] : [];
+    const have = T.filter(([i]) => bit(b[2],i)), miss = have.filter(([i]) => bit(b[3],i)).map(x => x[1]);
+    add({g, n, src:'OBD ' + p, raw:rawHex(b), t:!have.length ? null : miss.length ? 'nem futott le: ' + miss.join(', ') : 'mind lefutott'});
+  }
+}
+async function runSurvey(){
+  const gen = connGen, res = {ts:Date.now(), verzio:VERSION, allapot:'kész', megjegyzes:[], tetelek:[]};
+  const abort = m => { const e = new Error(m); e.svAbort = true; return e; };
+  const add = o => { if (o.ok == null) o.ok = o.t != null || Number.isFinite(o.v); if (!Number.isFinite(o.v)) delete o.v; res.tetelek.push(o); };
+  let n = 0, inModule = false; const total = SV_ENGINE.length + SV_MODULES.reduce((a, m) => a + m[3].length, 0) + 8;
+  const alive = () => { if (svStop) throw abort('leállítva'); if (!connected || connGen !== gen) throw abort('a kapcsolat megszakadt'); };
+  /* Álló autó ellenőrzése. Csak a motorvezérlő címén hívható; NO DATA = áll a motor / nincs sebességjel. */
+  const standing = async () => {
+    const r = await readPidR('0D'); alive();
+    if (r.b && r.b.length) { setValue('speed', r.b[0]); if (r.b[0] > 0) throw abort('az autó mozog (' + r.b[0] + ' km/h)'); }
+    else if (!r.nodata) throw abort('a sebesség nem olvasható');
+  };
+  let lastTp = Date.now();
+  const guard = async () => {
+    alive(); $('svInfo').textContent = `Lekérdezés: ${Math.min(++n, total)}/${total}…`;
+    if (!inModule && n % 6 === 1) await standing();
+    if (extSession && Date.now() - lastTp > 2000) { await elm.cmd('3E00', 800); lastTp = Date.now(); }
+  };
+  const one = async ([g, name, did, dec, f, o, u, min, max, note], ses) => {
+    await guard();
+    const r = await readDid(did); alive();
+    if (!r.bytes) return r;
+    const v = SV_DEC[dec](r.bytes) * f + o;
+    add({g, n:name, src:did, raw:r.raw, v, u, ok:Number.isFinite(v) && v >= min && v <= max, ...(ses ? {ses} : {}), ...(note ? {m:note} : {})});
+    return r;
+  };
+  const miss = (g, n, src, err) => res.tetelek.push({g, n, src, ok:false, err});
+  try {
+    await standing();
+    await readTempNow(); alive();
+    const hot = regenBusy();
+    await surveyStd(add, guard);
+    // Motorvezérlő: előbb a jelenlegi (alap) munkamenetben, a hiányzók kiterjesztettben
+    if (extSession || extUnsure) await leaveExt('Átvilágítás');
+    const todo = [];
+    for (const it of SV_ENGINE) { const r = await one(it); if (!r.bytes) todo.push([it, r.err]); }
+    let ext = 'nem kellett';
+    if (todo.length) { await standing(); ext = await enterExt(); alive(); }
+    if (ext === 'wait') res.megjegyzes.push('Regenerálás / forró DPF miatt a kiterjesztett munkamenetet kihagytam. Ismételd meg később.');
+    if (ext === 'fail') res.megjegyzes.push('Az autó nem engedte a kiterjesztett munkamenetet.');
+    for (const [it, err] of todo) {
+      if (ext === 'ok' && n % 10 === 0) { await readTempNow(); if (regenBusy()) { ext = 'wait'; await leaveExt('Átvilágítás: regenerálás'); res.megjegyzes.push('Közben regenerálás indult, a kiterjesztett munkamenetet abbahagytam.'); } }
+      const r = ext === 'ok' ? await one(it, '1003') : {err:ext === 'wait' ? 'kihagyva (regen)' : err};
+      if (!r.bytes) miss(it[0], it[1], it[2], r.err);
+    }
+    const ord = t => { const i = SV_ENGINE.findIndex(x => x[2] === t.src); return i < 0 ? -1 : i; };
+    res.tetelek.sort((a, b) => ord(a) - ord(b));   // a két menet eredménye a lista sorrendjében
+    if (extSession) await leaveExt('Átvilágítás vége');
+    // Más vezérlők csak alap munkamenetben; regen közben nem
+    if (hot || regenBusy()) res.megjegyzes.push('Regenerálás közben a többi vezérlőt nem kérdeztem le.');
+    else for (const [name, tx, rx, items] of SV_MODULES) {
+      await standing();
+      inModule = true; hdrDirty = true;
+      const h = [await elm.cmd('ATSH' + tx), await elm.cmd('ATCRA' + rx)]; alive();
+      let silent = 0;
+      if (h.every(x => /OK/.test(x))) for (const it of items) { const r = await one([name, ...it]); if (!r.bytes) { miss(name, it[0], tx + ':' + it[1], r.err); if (!r.nrc && ++silent >= 2) break; } }
+      else silent = 2;
+      if (silent >= 2 && !res.tetelek.some(t => t.g === name && t.raw)) { res.tetelek = res.tetelek.filter(t => t.g !== name); res.megjegyzes.push(name + ' (' + tx + '): nem válaszolt ezen a protokollon.'); }
+      await resetHdr(); inModule = false; alive();
+    }
+  } catch (e) { res.allapot = 'megszakadt: ' + (e && e.svAbort ? e.message : btErrText(e)); conLog('Átvilágítás ' + res.allapot); }
+  // Rendrakás: a motorvezérlő címe és az alap munkamenet; ha most nem megy, a lekérdezési ciklus pótolja (hdrDirty / extGuard)
+  if (connected && connGen === gen) {
+    try { if (hdrDirty) await resetHdr(); if (extSession) await leaveExt('Átvilágítás vége'); } catch (e) { if (extSession) { extSession = false; extUnsure = true; } conLog('Átvilágítás utáni visszaállítás később: ' + errStr(e)); }
+  }
+  return res;
+}
+function renderSurvey(res){
+  if (!res) { $('svOut').innerHTML = ''; return; }
+  const T = res.tetelek, val = t => t.t != null ? t.t : fmt(t.v, t.u === 'kód' || t.u === 'nyers' || t.u === 'km' ? 0 : Math.abs(t.v) >= 100 ? 1 : 2) + ' ' + t.u;
+  const ok = T.filter(t => t.ok).length, odd = T.filter(t => !t.ok && t.raw).length, no = T.length - ok - odd;
+  const lim = T.find(t => t.src === '1793' && t.ok), ash = T.find(t => t.src === '178C' && t.ok);
+  let h = `<div class="card"><b>${esc(fmtTime(res.ts))}</b> · ${esc(res.allapot)}<br>Működik: <b class="g">${ok}</b> · furcsa érték: <b class="o">${odd}</b> · nincs válasz: <b>${no}</b>`;
+  if (lim && ash) h += `<br>Hamu: <b class="${ash.v >= lim.v ? 'r' : ash.v >= lim.v * 0.85 ? 'o' : 'g'}">${esc(fmt(ash.v,1))} g</b> a ${esc(fmt(lim.v,1))} g-os határhoz képest (${esc(fmt(ash.v / lim.v * 100,0))}%). Számított érték, nem mérés.`;
+  h += res.megjegyzes.map(m => `<br><span class="note">${esc(m)}</span>`).join('') + '</div>';
+  for (const g of [...new Set(T.map(t => t.g))]) {
+    const L = T.filter(t => t.g === g && t.raw), N = T.filter(t => t.g === g && !t.raw);
+    h += `<div class="card" style="margin-top:8px"><h3>${esc(g)}</h3>`;
+    if (L.length) h += `<table>${L.map(t => `<tr><td>${esc(t.n)}<div class="note" style="font-size:11px;word-break:break-all">${esc(t.src)}${t.ses ? ' · 1003' : ''} · ${esc(t.raw)}${t.m ? ' · ' + esc(t.m) : ''}</div></td><td class="n" style="white-space:normal">${t.ok ? esc(val(t)) : '<span class="o">? ' + esc(t.v != null ? val(t) : 'nem értelmezhető') + '</span>'}</td></tr>`).join('')}</table>`;
+    if (N.length) h += `<div class="note" style="margin-top:4px">Nincs válasz: ${esc(N.map(t => t.n + ' (' + t.err + ')').join(', '))}</div>`;
+    h += '</div>';
+  }
+  $('svOut').innerHTML = h;
+}
+const SV_LOCK = ['btnSurvey','btnDtc','btnExport','btnScan','btnCon','btnReprobe'];
+$('btnSurvey').onclick = async () => {
+  if (surveying) return;
+  if (!connected) { $('svInfo').textContent = 'Előbb csatlakozz.'; return; }
+  if (!loopP) { $('svInfo').textContent = 'Most más olvasás fut, várd meg a végét.'; return; }
+  surveying = true; svStop = false; for (const id of SV_LOCK) $(id).disabled = true; $('btnSurveyStop').disabled = false;
+  $('svInfo').textContent = 'Indul…';
+  try {
+    const res = await withPause(runSurvey);
+    surveys = [res, ...surveys].slice(0, 12); store.set('surveys', surveys);
+    renderSurvey(res); $('svInfo').textContent = res.allapot === 'kész' ? 'Kész. Az eredményt a teljes export is tartalmazza.' : 'Az átvilágítás ' + res.allapot + '. A részeredmény megmaradt.';
+  } catch (e) { $('svInfo').textContent = 'Hiba: ' + errStr(e); }
+  finally { surveying = false; for (const id of SV_LOCK) $(id).disabled = false; $('btnSurveyStop').disabled = true; }
+};
+$('btnSurveyStop').onclick = () => { svStop = true; };
+
 /* ---------- Fülek, beállítások ---------- */
 for (const b of document.querySelectorAll('nav button')) b.onclick = () => {
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('act', x === b));
@@ -1249,10 +1437,10 @@ for (const b of document.querySelectorAll('nav button')) b.onclick = () => {
 for (const id of ['optBeep','optSpeech','optWake','optExt']) { const el = $(id); el.checked = store.get(id, el.checked); el.onchange = () => store.set(id, el.checked); }
 
 const bootP = idb.open().then(migrateV5).then(renderSampleInfo).catch(e => conLog('indítási hiba: ' + errStr(e)));
-renderMap(); renderLog();
+renderMap(); renderLog(); renderSurvey(surveys[0]);
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
 else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
-window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, engineState, dpState:() => ({dpOffset, extSession, extPaused})};
+window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, surveys:() => surveys, engineState, dpState:() => ({dpOffset, extSession, extPaused})};
 }
 </script>
 </body>

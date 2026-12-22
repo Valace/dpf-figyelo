@@ -16,6 +16,8 @@
     no7A: false,              // a valódi autóhoz hasonlóan nincs OBD 7A (DPF nyomás) PID
     dpRun: -5,                // nyomáskülönbség járó motornál, regen nélkül (hPa)
     dpOff: 0.5,               // nyomáskülönbség álló motornál (érzékelő-offset, hPa)
+    survey: false,            // az átvilágítás többlet-adatai (DID-ek, OBD 34/41/4F/77/85, műszerfal a 714-en; a 710 és a 746 néma)
+    parked: false,            // álló autó (sebesség 0)
     gattError: null,          // 'network' | 'bare' → gatt.connect() hibával tér vissza
     requestError: null,       // 'number' | 'cancel' → requestDevice() hibával tér vissza
     writeWithoutResponse: false,  // a Vgate karakterisztika tulajdonságai: write + notify
@@ -69,7 +71,7 @@
       sootCalc, sootMeas: done ? 5.3 + (t - cfg.regenEnd) * 0.01 : sootCalc * 1.4,
       tBefore: R ? 625 : off ? 430 : 280, tAfter: R ? 510 : off ? 400 : 255, tSurface: R ? 601 : 259, oil: 92,
       dp: off ? cfg.dpOff : R ? 75 : cfg.dpRun,
-      rpm: off ? 0 : 1700 + Math.round(Math.sin(t) * 50), speed: off ? 0 : 62
+      rpm: off ? 0 : 1700 + Math.round(Math.sin(t) * 50), speed: off || cfg.parked || (cfg.parkUntil && t < cfg.parkUntil) ? 0 : 62
     };
   }
 
@@ -102,12 +104,16 @@
     '178C': () => u16(1024)
   };
   const DIDS = Object.assign({}, DIDS_COMMON, cfg.family === 'eu5' ? DIDS_EU5 : DIDS_EU6, cfg.dp14f5 ? {'14F5': s => s16(s.dp)} : {});
-  const EXT_ONLY = new Set(cfg.dp14f5 === 'ext' ? ['14F5'] : []);
+  const SURVEY = {'1793': () => u16(11000), '178C': () => u16(1025), '10FF': () => s16(35), '1105': () => s16(-20), '1100': () => s16(180), '1104': () => s16(-195),
+    '1057': () => u16(65000), '11C1': () => [0]};   // 1057: hihetetlen érték (65 bar)
+  const CLUSTER = {'2203': () => u24(346100), '2206': () => [38]};
+  if (cfg.survey) Object.assign(DIDS, SURVEY);
+  const EXT_ONLY = new Set([...(cfg.dp14f5 === 'ext' ? ['14F5'] : []), ...(cfg.survey ? ['1793','1100'] : [])]);
   const pendingOnce = new Set([cfg.family === 'eu5' ? '178C' : '406C']);   // első kérésre 7F 22 78 (válasz függőben)
 
   /* ---------- OBD mode 01 ---------- */
   const SUPPORTED = ['01','04','05','0B','0C','0D','0F','10','11','1C','1F','20','21','23','2C','2D','31','33','40','42','46','49','5C','5E','60',
-    '62','69','6B','70','73','78','7A','7C','80','83','8B','A0','A6'].filter(p => !(cfg.no7A && p === '7A'));
+    '62','69','6B','70','73','78','7A','7C','80','83','8B','A0','A6', ...(cfg.survey ? ['34','41','4F','77','85'] : [])].filter(p => !(cfg.no7A && p === '7A'));
   function mask(base){
     let m = 0;
     for (const p of SUPPORTED) { const n = parseInt(p, 16) - base; if (n >= 1 && n <= 32) m |= 1 << (32 - n); }
@@ -135,6 +141,11 @@
       case '2D': return [128];
       case '31': return u16(4520);
       case '33': return [100];
+      case '34': return [0x15, 0x83, 0x81, 0x6F];   // valódi válaszok (RIS-225, 2026-12-08)
+      case '41': return [0x00, 0x0E, 0xEB, 0x62];
+      case '4F': return [0x20, 0, 0, 0];
+      case '77': return [0x03, 0x60, 0x49, 0, 0];
+      case '85': return [0x07, 0, 4, 0, 4, 0x7A, 0, 0, 0, 0];
       case '42': return u16(14100);
       case '46': return [45];
       case '49': return [50];
@@ -156,7 +167,8 @@
   }
 
   /* ---------- ELM327 ---------- */
-  const elm = {echo: true, spaces: true, lf: false, headers: false};
+  const elm = {echo: true, spaces: true, lf: false, headers: false, sh: '7DF', cra: ''};
+  mock.elm = elm;
   const bytes = b => b.map(x => hx(x)).join(elm.spaces ? ' ' : '');
   function frames(payload){
     if (payload.length <= 7) return [bytes(payload)];
@@ -174,7 +186,7 @@
 
   function at(c){
     const a = c.slice(2);
-    if (a === 'Z' || a === 'WS') { Object.assign(elm, {echo: true, spaces: true, lf: false, headers: false}); return reply(['', '', 'ELM327 v2.2']); }
+    if (a === 'Z' || a === 'WS') { Object.assign(elm, {echo: true, spaces: true, lf: false, headers: false, sh: '7DF', cra: ''}); return reply(['', '', 'ELM327 v2.2']); }
     if (a === 'D') { Object.assign(elm, {echo: true, spaces: true, headers: false}); return reply(['OK']); }
     const flag = {E: 'echo', S: 'spaces', L: 'lf', H: 'headers'}[a[0]];
     if (flag && /^[01]$/.test(a.slice(1))) { elm[flag] = a[1] === '1'; return reply(['OK']); }
@@ -183,6 +195,8 @@
     if (a === 'RV') return reply(['12.6V']);
     if (a === 'DP') return reply(['ISO 15765-4 (CAN 11/500)']);
     if (a === 'DPN') return reply(['A6']);
+    if (/^SH[0-9A-F]{3}$/.test(a)) elm.sh = a.slice(2);
+    if (/^CRA/.test(a)) elm.cra = a.slice(3);
     if (/^(SPA?[0-9A-C]|TPA?[0-9A-C]|AT[0-2]|SH[0-9A-F]{3,8}|CRA[0-9A-FX]{0,8}|ST[0-9A-F]{2}|CAF[01]|CFC[01]|M[01]|AL|NL|R[01]|PC)$/.test(a)) return reply(['OK']);
     return reply(['?']);
   }
@@ -190,6 +204,11 @@
   const DTC_VAG = [[0x00, 0x13, 0x7A, 0xAF], [0x00, 0x12, 0x34, 0x50], [0x00, 0x45, 0x67, 0x10]];   // 1 aktív (P067300), 2 „teszt nem futott le”
   function ecu(c){
     const s = sim(), sid = parseInt(c.slice(0, 2), 16), now = Date.now();
+    if (!/^7(E0|DF)$/.test(elm.sh) || (elm.cra && elm.cra !== '7E8')) {   // más vezérlő (vagy rossz szűrő)
+      (mock.other = mock.other || []).push(elm.sh + ':' + c);
+      if (!cfg.survey || elm.sh !== '714' || elm.cra !== '77E' || c.slice(0, 2) !== '22') return ['NO DATA'];
+      const f = CLUSTER[c.slice(2, 6)]; return f ? frames([0x62, parseInt(c.slice(2, 4), 16), parseInt(c.slice(4, 6), 16), ...f()]) : neg(0x22, 0x31);
+    }
     if (mock.session === 3 && now - mock.sessionTs > 5000) mock.session = 1;   // S3-időzítő: kérés nélkül 5 s után vissza alapba
     mock.sessionTs = now;
     switch (c.slice(0, 2)) {
