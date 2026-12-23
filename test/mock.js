@@ -141,7 +141,7 @@
       case '2D': return [128];
       case '31': return u16(4520);
       case '33': return [100];
-      case '34': return [0x15, 0x83, 0x81, 0x6F];   // valódi válaszok (RIS-225, 2026-12-08)
+      case '34': return [0x15, 0x83, 0x81, 0x6F];   // valódi válaszok (2026-12-08)
       case '41': return [0x00, 0x0E, 0xEB, 0x62];
       case '4F': return [0x20, 0, 0, 0];
       case '77': return [0x03, 0x60, 0x49, 0, 0];
@@ -192,7 +192,7 @@
     if (flag && /^[01]$/.test(a.slice(1))) { elm[flag] = a[1] === '1'; return reply(['OK']); }
     if (a === 'I') return reply(['ELM327 v2.2']);
     if (a === '@1') return reply(['OBDII to RS232 Interpreter']);
-    if (a === 'RV') return reply(['12.6V']);
+    if (a === 'RV') return reply([(mock.volts || 12.6).toFixed(1) + 'V']);
     if (a === 'DP') return reply(['ISO 15765-4 (CAN 11/500)']);
     if (a === 'DPN') return reply(['A6']);
     if (/^SH[0-9A-F]{3}$/.test(a)) elm.sh = a.slice(2);
@@ -246,6 +246,7 @@
     if (c.startsWith('AT')) return at(c);
     if (!/^[0-9A-F]+$/.test(c) || c.length % 2) return reply(['?']);
     if (FORBIDDEN.some(r => r.test(c))) { mock.forbidden.push(c); return reply(neg(parseInt(c.slice(0, 2), 16), 0x11)); }
+    if (mock.canError) return reply(['CAN ERROR']);   // az autó alszik / nincs gyújtás: az adapter él, a busz nem nyugtáz
     return reply(ecu(c));
   }
 
@@ -273,9 +274,10 @@
     }
     _respond(cmd){
       const echo = elm.echo ? cmd + '\r' : '';
+      const lat = mock.slowNext ? mock.slowNext : cfg.latency; mock.slowNext = 0;   // egyszeri késő válasz (időtúllépés-próba)
       const out = echo + handle(cmd), gen = device.gatt._gen;
       this._q = this._q.then(async () => {
-        await wait(cfg.latency);
+        await wait(lat);
         for (let i = 0; i < out.length; i += 20) {   // 20 bájtos BLE-értesítésekben, mint a valódi adapter
           if (!device.gatt.connected || device.gatt._gen !== gen) return;
           this._notify(out.slice(i, i + 20));

@@ -53,8 +53,8 @@ async function open(browser, cfg = {}){
   return {ctx, page, errors};
 }
 const text = (page, sel) => page.$eval(sel, e => e.textContent);
-async function until(page, fn, arg, timeout = 10000){
-  try { await page.waitForFunction(fn, arg, {timeout, polling: 200}); return true; } catch { return false; }
+async function until(page, fn, arg, timeout = 10000, polling = 200){
+  try { await page.waitForFunction(fn, arg, {timeout, polling}); return true; } catch { return false; }
 }
 const statusIs = (page, re, timeout) => until(page, src => new RegExp(src).test(document.getElementById('status').textContent), re.source, timeout);
 async function shot(page, name){ await page.screenshot({path: path.join(OUT, `shot-${bname}-${name}.png`), fullPage: true}); }
@@ -88,7 +88,7 @@ async function fo(browser){
 
   check('csatlakozás és DID-próbálás lefut', await connectOk(page), await text(page, '#status'));
   const st = await text(page, '#status');
-  check('11/13 jel kap DID-et', /11\/13/.test(st), st);
+  check('11/16 jel kap DID-et', /11\/16/.test(st), st);
   const req = await page.evaluate(() => window.__mock.requestOptions);
   check('requestDevice: acceptAllDevices + optionalServices tartalmazza a Vgate szolgáltatást', req && req.acceptAllDevices && (req.optionalServices || []).includes(SVC), JSON.stringify(req));
   const init = await page.evaluate(() => window.__mock.cmds.slice(0, 10));
@@ -96,6 +96,7 @@ async function fo(browser){
   const map = await page.evaluate(() => window.__dpf.mapping());
   check('hozzárendelés: 208B / 208C / 208D / 207D / 406C', map.sootCalc?.did === '208B' && map.sootMeas?.did === '208C' && map.distRegen?.did === '208D' && map.regenDur?.did === '207D' && map.ash?.did === '406C', JSON.stringify(map));
   check('7F 22 78 (válasz függőben) után újrapróbálja a DID-et', await page.evaluate(() => window.__mock.count(/^22406C$/)) >= 2);
+  await until(page, () => window.__dpf.supported().includes('A6'), null, 5000);   // a felderítés a jel-próba után még fut
   const sup = await page.evaluate(() => window.__dpf.supported());
   check('támogatott PID-ek felderítése több blokkon át (0100…01A0)', sup.includes('8B') && sup.includes('A6') && sup.includes('7A'), sup.join(' '));
 
@@ -208,7 +209,7 @@ async function eu5(browser){
   const {ctx, page, errors} = await open(browser, {family: 'eu5', regenStart: 8, regenEnd: 20});
   check('csatlakozás', await connectOk(page), await text(page, '#status'));
   const st = await text(page, '#status');
-  check('9/13 jel (nincs 207D, 20D8)', /9\/13/.test(st), st);
+  check('9/16 jel (nincs 207D, 20D8)', /9\/16/.test(st), st);
   const map = await page.evaluate(() => window.__dpf.mapping());
   check('tartalék DID-ek: 114F / 114E / 1156 / 115E / 178C', map.sootCalc?.did === '114F' && map.sootMeas?.did === '114E' && map.distRegen?.did === '1156' && map.timeRegen?.did === '115E' && map.ash?.did === '178C' && !map.regenDur, JSON.stringify(map));
   check('hamu (178C, /10): 102,40 g', await until(page, () => document.getElementById('v-ash').textContent.includes('102,40'), null, 10000), await text(page, '#v-ash'));
@@ -437,17 +438,17 @@ async function atvilagitasHibak(browser){
     await readOnlyChecks(page); noErrors(errors); await ctx.close(); }
   { const {ctx, page, errors} = await svStart(browser, {});
     await page.click('#btnSurvey');
-    check('eljut a műszerfalig', await until(page, () => window.__mock.elm.sh === '714', null, 30000));
+    check('eljut a műszerfalig', await until(page, () => window.__mock.elm.sh === '714' && (window.__mock.other || []).length > 0, null, 30000, 10));
     await page.evaluate(() => window.__mock.drop());
     check('szakadás más vezérlőn: megszakad, részeredmény megmarad', await svDone(page) && /megszakadt/.test((await svLast(page)).allapot) && (await svLast(page)).tetelek.length > 5, (await svLast(page))?.allapot);
     check('újracsatlakozás után a motorvezérlőt olvassa', await statusIs(page, /Újra kapcsolódva/, 15000) && await onEngine(page) && await until(page, n => window.__mock.cmds.lastIndexOf('010C') > n, await cmdCount(page)), await text(page, '#status'));
     await ctx.close(); }
   { const {ctx, page, errors} = await svStart(browser, {});
     await page.click('#btnSurvey');
-    await until(page, () => window.__mock.elm.sh === '714', null, 30000);
+    await until(page, () => window.__mock.elm.sh === '714' && (window.__mock.other || []).length > 0, null, 30000, 10)   /* rövid ablak: ~0,1 s */;
     await page.evaluate(() => { window.__i = window.__mock.cmds.length; window.__mock.failWrites(6000); });
     await svDone(page); await sleep(6000);
-    check('iOS-felfüggesztés más vezérlőn: a cím helyreáll, mielőtt motoradatot olvasna', await until(page, () => window.__dpf.fresh('rpm'), null, 15000) && await onEngine(page));
+    check('iOS-felfüggesztés más vezérlőn: a cím helyreáll, mielőtt motoradatot olvasna', await until(page, () => window.__mock.cmds.lastIndexOf('010C') > window.__i && window.__dpf.fresh('rpm'), null, 20000) && await onEngine(page), await page.evaluate(() => window.__mock.elm.sh + ' ' + window.__mock.cmds.slice(-8).join(' ')));
     const oth = await page.evaluate(() => window.__mock.other.filter(c => !/:22/.test(c)));
     check('rossz címre nem ment motorlekérdezés', oth.length === 0, JSON.stringify(oth));
     noErrors(errors); await ctx.close(); }
@@ -465,6 +466,72 @@ async function atvilagitasRegen(browser){
   await readOnlyChecks(page); noErrors(errors); await ctx.close();
 }
 
+/* ---------- 14. Az autó nem válaszol (CAN ERROR) ---------- */
+async function nema(browser){
+  // a) csatlakozás gyújtás nélkül: a mentett hozzárendelés megmarad, gyújtás után magától indul
+  let {ctx, page, errors} = await open(browser, {family: 'eu5', regenStart: 900, regenEnd: 950});
+  await connectOk(page);
+  const n = await page.evaluate(() => Object.keys(window.__dpf.mapping()).length);
+  await page.click('#btnConnect'); await sleep(400);
+  await page.evaluate(() => { window.__mock.canError = true; window.__mock.volts = 12.4; });
+  await page.click('#btnConnect');
+  check('gyújtás nélkül: „nem válaszol (CAN ERROR)”, feszültséggel', await statusIs(page, /nem válaszol \(CAN ERROR\).*12,4 V/, 15000), await text(page, '#status'));
+  check('a mentett DID-hozzárendelés megmarad', await page.evaluate(() => Object.keys(window.__dpf.mapping()).length) === n);
+  const [d] = [await (async () => { await page.click('nav button[data-tab="log"]'); return download(page, '#btnExport'); })()];
+  const j = JSON.parse(d.text);
+  check('export néma autónál: jelzi, nem kérdez végig mindent, a minták megvannak', j.auto_valaszol === false && !j.did_pillanatkep && Array.isArray(j.mintak), JSON.stringify(Object.keys(j)));
+  await page.evaluate(() => { window.__mock.canError = false; window.__mock.volts = 14.6; });
+  check('gyújtás után magától próbálja a DID-eket és olvas', await until(page, () => !window.__dpf.ecuState().ecuLost && window.__dpf.fresh('sootMeas'), null, 25000), await text(page, '#status'));
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
+  // b) regen közben elveszett busz: 12,4 V-on a motor bizonyítottan áll → megszakadt; 14 V-on nem tudható → a regen nyitva marad
+  for (const [v, re] of [[12.4, /^megszakadt \(motor/], [14.4, /^folyamatban/]]) {
+    ({ctx, page, errors} = await open(browser, {family: 'eu5', regenStart: 5, regenEnd: 900}));
+    await connectOk(page);
+    await until(page, () => window.__dpf.regen.active, null, 20000);
+    await page.evaluate(x => { window.__mock.volts = x; window.__mock.canError = true; }, v);
+    await until(page, () => window.__dpf.ecuState().ecuLost && window.__dpf.ecuState().adapterV != null, null, 15000); await sleep(7000);
+    const l = await logOf(page);
+    check(`CAN ERROR regen közben, ${v} V → ${re.source}`, l.length === 1 && re.test(l[0].status), JSON.stringify(l));
+    noErrors(errors); await ctx.close();
+  }
+}
+/* ---------- 15. Késve befutó válasz ---------- */
+async function kesoValasz(browser){
+  const {ctx, page, errors} = await open(browser, {regenStart: 900, regenEnd: 950});
+  await connectOk(page); await tab(page, 'set'); await sleep(1500);
+  const n0 = await page.evaluate(() => window.__mock.cmds.filter(c => c === 'ATZ').length);
+  await page.evaluate(() => { window.__mock.slowNext = 2700; }); await sleep(6000);
+  const v = await page.evaluate(() => ({z: window.__mock.cmds.filter(c => c === 'ATZ').length, sc: window.__dpf.values.sootCalc, tb: window.__dpf.values.tBefore, f: window.__dpf.fresh('sootCalc')}));
+  check('egy késő válasz nem csúsztatja el a többit és nem indít adapter-újraindítást', v.z === n0 && v.f && Math.abs(v.sc - 18.4) < 0.001 && v.tb > 270 && v.tb < 290, JSON.stringify(v));
+  noErrors(errors); await ctx.close();
+}
+/* ---------- 16. Állapotgép valós lefutásokkal (2026-12) ---------- */
+async function allapotgep(browser){
+  const {ctx, page, errors} = await open(browser);
+  const run = steps => page.evaluate(steps => {
+    const D = window.__dpf, st = D.newRegenState(), log = [], ev = [];
+    let ts = 1.8e12;
+    for (const [sec, n, o] of steps) for (let i = 0; i < n; i++) { ts += sec * 1000; for (const e of D.regenStep(st, log, {ts, tIn: null, dist: null, sootCalc: null, sootMeas: null, engine: null, durActive: null, odo: null, ...o})) ev.push(e.type); }
+    return {ev, log: log.map(e => ({s: e.status, b: !!e.burned, r: !!e.distReset, i: e.interval})), prep: !!st.prep};
+  }, steps);
+  const on = {engine: true}, drive = {...on, tIn: 200, dist: 6.1, sootCalc: 7.6, sootMeas: 21, time: 13}, hot = {...on, tIn: 630, dist: 9.4, sootCalc: 20, sootMeas: 21.7, time: 24};
+  const burnt = {...on, tIn: 300, dist: 9.4, sootCalc: 6.9, sootMeas: 8.9, time: 36}, off = {engine: false, tIn: 270, dist: 9.4, time: 36.7};
+  let r = await run([[5, 5, drive], [5, 3, {...drive, sootCalc: 21}]]);
+  check('felfűtés: a számított korom ugrása jelez', r.ev.join() === 'prep' && r.prep, JSON.stringify(r));
+  r = await run([[5, 20, hot], [5, 14, burnt]]);
+  check('kiégett 60 s után, még a nullázódás előtt', r.log[0].b && r.log[0].s === 'ellenőrzés…', JSON.stringify(r));
+  r = await run([[5, 20, hot], [5, 14, burnt], [5, 3, off], [5, 3, {...off, dist: 0}]]);
+  check('kiégett, leállítás, késői nullázódás → egy befejezett sor', r.log.length === 1 && r.log[0].s === 'befejezett' && r.log[0].r, JSON.stringify(r));
+  r = await run([[5, 20, hot], [5, 3, {...off, tIn: 600}]]);
+  check('forrón leállítva → megszakadt', r.log.length === 1 && /^megszakadt/.test(r.log[0].s), JSON.stringify(r));
+  r = await run([[5, 20, hot], [5, 40, {...hot, tIn: 380, sootMeas: 18}]]);
+  check('sok korommal hűlve nem számít kiégettnek', !r.log[0].b, JSON.stringify(r));
+  r = await run([[5, 5, {...drive, dist: 9.6, time: 34}], [7200, 1, {...drive, dist: 14.7, time: 31}], [5, 3, {...drive, dist: 14.8, time: 31.2}]]);
+  check('adathézagban nullázódott: az idő csökkenése elárulja', r.log.length === 1 && /nem figyelt/.test(r.log[0].s), JSON.stringify(r));
+  await tab(page, 'state'); await shot(page, 'allapot');
+  noErrors(errors); await ctx.close();
+}
+
 (async () => {
   const only = (process.argv[3] || '').split(',').filter(Boolean);   // pl. „fo,eu5”: csak ezek a forgatókönyvek
   const which = (process.argv[2] || process.env.BROWSER || 'chromium').toLowerCase();
@@ -474,13 +541,14 @@ async function atvilagitasRegen(browser){
   for (const name of list) {
     bname = name;
     let browser;
-    try { browser = await pw[name].launch(); }
+    try { browser = await pw[name].launch(process.env.PW_EXECUTABLE ? {executablePath: process.env.PW_EXECUTABLE} : {}); }
     catch (e) { scen = 'indítás'; check(`${name} indítása`, false, e.message.split('\n')[0] + ` – telepítés: test/node_modules/.bin/playwright install ${name}`); continue; }
     for (const [fn, label] of [[fo, 'Fő folyamat: csatlakozás, élő adatok, regenerálás, exportok, hibakódok, kereső'], [eu5, 'Régi (EU5) DID-család, hőmérséklet-alapú felismerés'],
       [megszakadas, 'Kapcsolatvesztés regen közben'], [motorleallas, 'Motorleállás regen közben'], [hibak, 'Csatlakozási hibák'], [kitoltes, 'Kitöltő bájtok (robusztusság)'],
       [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset'], [munkamenet, 'Kiterjesztett munkamenet elvesztése és helyreállítása'],
       [regenSzakadasban, 'BLE-szakadás közben indult regen: nincs munkamenet-váltás'], [regenCsatlakozaskor, 'Csatlakozás futó regen közben, utána pótolt DID-próba'],
-      [atvilagitas, 'Teljes átvilágítás'], [atvilagitasHibak, 'Átvilágítás: mozgó autó, szakadás, felfüggesztés'], [atvilagitasRegen, 'Átvilágítás regen közben, leállítás']]) {
+      [atvilagitas, 'Teljes átvilágítás'], [atvilagitasHibak, 'Átvilágítás: mozgó autó, szakadás, felfüggesztés'], [atvilagitasRegen, 'Átvilágítás regen közben, leállítás'],
+      [nema, 'Az autó nem válaszol (CAN ERROR)'], [kesoValasz, 'Késve befutó válasz'], [allapotgep, 'Állapotgép: felfűtés, kiégés, késői nullázódás']]) {
       if (only.length && !only.includes(fn.name)) continue;
       scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
       try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }
