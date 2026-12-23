@@ -528,6 +528,33 @@ async function allapotgep(browser){
   check('sok korommal hűlve nem számít kiégettnek', !r.log[0].b, JSON.stringify(r));
   r = await run([[5, 5, {...drive, dist: 9.6, time: 34}], [7200, 1, {...drive, dist: 14.7, time: 31}], [5, 3, {...drive, dist: 14.8, time: 31.2}]]);
   check('adathézagban nullázódott: az idő csökkenése elárulja', r.log.length === 1 && /nem figyelt/.test(r.log[0].s), JSON.stringify(r));
+  // v12: túl hosszú, illetve elfogyott korom mellett tovább futó regen
+  const pm = {...hot, sootCalc: 0.8, sootMeas: 10};
+  r = await run([[5, 20, hot], [5, 280, {...hot, sootCalc: 8, sootMeas: 12}]]);
+  check('25 percig forró regen előtt még nincs jelzés', !r.ev.includes('long'), JSON.stringify(r.ev));
+  r = await run([[5, 20, hot], [5, 300, {...hot, sootCalc: 8, sootMeas: 12}]]);
+  check('25 perc után egyszer jelez, korom-jelzés nélkül', r.ev.filter(x => x === 'long').length === 1 && !r.ev.includes('nosoot'), JSON.stringify(r.ev));
+  r = await run([[5, 20, hot], [5, 30, pm]]);
+  check('elfogyott korom: 3 perc előtt nem jelez', !r.ev.includes('nosoot'), JSON.stringify(r.ev));
+  r = await run([[5, 20, hot], [5, 60, pm]]);
+  check('elfogyott korom, magas mért érték: 3 perc után egyszer jelez', r.ev.filter(x => x === 'nosoot').length === 1, JSON.stringify(r.ev));
+  r = await run([[5, 20, hot], [5, 100, {...pm, sootMeas: 5.3}]]);
+  check('elfogyott korom, alacsony mért érték: nincs jelzés', !r.ev.includes('nosoot'), JSON.stringify(r.ev));
+  r = await run([[5, 20, hot], [5, 5, pm], [1200, 1, pm]]);
+  check('adathézag nem ad ki korom-jelzést', !r.ev.includes('nosoot'), JSON.stringify(r.ev));
+  // Állapot fül: az olajszint-érzékelő nem minősít, a korom-jelzés igen
+  const h = await page.evaluate(() => {
+    const D = window.__dpf, t = Date.now() - 3600000;
+    D.values.oilLevel = 30.3; D.values.oilMin = 32;
+    const a = D.health();
+    D.regen.log.unshift({id: t, start: t, end: t + 2700000, dur: 2700, status: 'befejezett', hotMs: 2700000, longTs: t + 1500000, noSoot: {ts: t, calc: 0.4, meas: 10}, sootMeas0: 21, sootMeas1: 5.2, sootCalc0: 21, sootCalc1: 0.4, interval: 24.3, dist0: 24.3, maxT: 640});
+    const b = D.health(); D.regen.persist(true);
+    return {a, b, rep: D.reportText()};
+  });
+  const oil = h.a.items.find(i => i.k === 'oil');
+  check('olajszint: nyers érték, minősítés nélkül, pálcára utal', oil.c === '' && /pálcával/.test(oil.h) && !/min/.test(oil.v), JSON.stringify(oil));
+  check('az olajszint nem befolyásolja az értékelést', /kevés az adat/.test(h.a.verdict), h.a.verdict);
+  check('korom-jelzés bekerül az értékelésbe és a szerviz-összefoglalóba', /elfogyása után/.test(h.b.verdict) && /túl hosszú, korom nélkül is futott/.test(h.rep) && /pálcával/.test(h.rep), h.b.verdict + ' | ' + h.rep);
   await tab(page, 'state'); await shot(page, 'allapot');
   noErrors(errors); await ctx.close();
 }
