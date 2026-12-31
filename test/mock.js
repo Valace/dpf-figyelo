@@ -62,7 +62,7 @@
     const R = !off && t >= cfg.regenStart && t < cfg.regenEnd;
     const done = t >= cfg.regenEnd && !(cfg.engineOffAt != null && cfg.engineOffAt < cfg.regenEnd);
     const span = cfg.regenEnd - cfg.regenStart;
-    const sootCalc = t < cfg.regenStart ? 18.4 : (R || off) ? Math.max(4, 18.4 - (Math.min(t, cfg.engineOffAt ?? t) - cfg.regenStart) * 14.4 / span) : 4.0;
+    const sootCalc = t < cfg.regenStart ? (cfg.soot0 ?? 18.4) : (R || off) ? Math.max(4, 18.4 - (Math.min(t, cfg.engineOffAt ?? t) - cfg.regenStart) * 14.4 / span) : 4.0;
     return {
       t, R, off, regenSeen: t >= cfg.regenStart,
       regenDur: R ? Math.floor(t - cfg.regenStart) + 1 : 0,
@@ -201,7 +201,7 @@
     return reply(['?']);
   }
 
-  const DTC_VAG = [[0x00, 0x13, 0x7A, 0xAF], [0x00, 0x12, 0x34, 0x50], [0x00, 0x45, 0x67, 0x10]];   // 1 aktív (P067300), 2 „teszt nem futott le”
+  const DTC_VAG = [[0x00, 0x13, 0x7A, cfg.glowPast ? 0x60 : 0xAF], [0x00, 0x12, 0x34, 0x50], [0x00, 0x45, 0x67, 0x10]];   // 1 aktív (P067300), 2 „teszt nem futott le”
   function ecu(c){
     const s = sim(), sid = parseInt(c.slice(0, 2), 16), now = Date.now();
     if (!/^7(E0|DF)$/.test(elm.sh) || (elm.cra && elm.cra !== '7E8')) {   // más vezérlő (vagy rossz szűrő)

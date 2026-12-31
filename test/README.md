@@ -37,10 +37,11 @@ node test/run.js all        # mindkettő (~4 perc)
 9. Teljes átvilágítás: OBD- és DID-értékek, hihetetlen és hiányzó válasz, más vezérlők (csak 22-es olvasás), mozgó autó, szakadás / felfüggesztés idegen címen (a motorvezérlő címe visszaáll), regen közben nincs 1003 és címváltás.
 10. Néma autó (`__mock.canError`): CAN ERROR-nál a DID-hozzárendelés megmarad, gyújtás után magától folytatja, az export jelzi; regen közben csak 13,2 V alatt számít motorleállásnak.
 11. Késve befutó válasz (`__mock.slowNext`): nem csúsznak el a válaszok, nincs fölösleges ATZ.
-12. Állapotgép valós lefutásokkal: felfűtés, kiégés, késői nullázódás, adathézagban történt nullázódás, túl hosszú és elfogyott korom mellett tovább futó regenerálás; az olajszint-érzékelő nem minősít.
+12. Állapotgép valós lefutásokkal: felfűtés, kiégés, késői nullázódás, adathézagban történt nullázódás, túl hosszú és elfogyott korom mellett tovább futó regenerálás; az olajszint-érzékelő nem minősít. v13: kimaradt regen a km-számlálóból, visszaszámolt időtartam, forró/lehűlt alapjárat, pálca és olajcsere.
+13. Esedékes regen (`soot0`) és korábban megbukott, most nem aktív teszt (`glowPast`).
 
 Telepített böngésző útvonala megadható: `PW_EXECUTABLE=/út/chrome-headless-shell node test/run.js`.
 
-Külön is futtathatók, párhuzamosan: `node test/run.js webkit nyomas,munkamenet` (nevek: fo, eu5, megszakadas, motorleallas, hibak, kitoltes, nyomas, munkamenet, regenSzakadasban, regenCsatlakozaskor, atvilagitas, atvilagitasHibak, atvilagitasRegen, nema, kesoValasz, allapotgep).
+Külön is futtathatók, párhuzamosan: `node test/run.js webkit nyomas,munkamenet` (nevek: fo, eu5, megszakadas, motorleallas, hibak, kitoltes, nyomas, munkamenet, regenSzakadasban, regenCsatlakozaskor, atvilagitas, atvilagitasHibak, atvilagitasRegen, nema, kesoValasz, allapotgep, esedekes).
 
 A ⚠ figyelmeztetések ismert kockázatok, nem buktatják a tesztet. Képernyőképeket (`shot-*.png`) és exportokat (`*.csv`, `*.json`) ír a `test/` mappába – ezeket a `.gitignore` kizárja, ne commitold.

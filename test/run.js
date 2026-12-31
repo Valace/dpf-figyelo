@@ -542,6 +542,39 @@ async function allapotgep(browser){
   check('elfogyott korom, alacsony mért érték: nincs jelzés', !r.ev.includes('nosoot'), JSON.stringify(r.ev));
   r = await run([[5, 20, hot], [5, 5, pm], [1200, 1, pm]]);
   check('adathézag nem ad ki korom-jelzést', !r.ev.includes('nosoot'), JSON.stringify(r.ev));
+  // v13: kimaradt és adathézagban véget ért regen (valós esetek, 2026-12-23…27)
+  const full = steps => page.evaluate(steps => {
+    const D = window.__dpf, st = D.newRegenState(), log = [], ev = []; let ts = 1.8e12;
+    for (const [sec, n, o] of steps) for (let i = 0; i < n; i++) { ts += sec * 1000; for (const e of D.regenStep(st, log, {ts, tIn: null, dist: null, sootCalc: null, sootMeas: null, engine: null, durActive: null, odo: null, ...o})) ev.push(e.type); }
+    return {ev, log, st, now: ts};
+  }, steps);
+  const cool = {...on, tIn: 250, sootCalc: 0.5, sootMeas: 5.2};
+  r = await full([[5, 5, {...cool, dist: 0, time: 1.3, clr: 724, run: 1600}], [86400, 1, {...cool, dist: 0, run: 4654}], [5, 3, {...cool, dist: 0, time: 2.1, clr: 843, run: 4660}]]);
+  check('km-számláló: 119 km ↔ 0 km → egy nem figyelt regen, ≤ 119 km', r.log.length === 1 && r.log[0].missed && r.log[0].intervalMax === 119 && r.log[0].clrAt === 843, JSON.stringify(r));
+  check('a nem figyelt regen ideje az „idő a regen óta” értékéből', Math.abs(r.log[0]?.resetAt - (r.now - 10000 - 2.1 * 60000)) < 1000, JSON.stringify(r.log));
+  r = await full([[5, 5, {...cool, dist: 1.2, time: 21, clr: 621, run: 140}], [86400, 5, {...cool, dist: 46.3, time: 49, clr: 701, run: 444}]]);
+  check('a km és az idő is nőtt, mégis kimaradt egy regen (80 ↔ 45 km)', r.log.length === 1 && Math.abs(r.log[0].intervalMax - 34.9) < 0.01 && r.log[0].resetAt == null, JSON.stringify(r.log));
+  r = await full([[5, 5, {...cool, dist: 5.2, time: 21, clr: 621, run: 140}], [86400, 5, {...cool, dist: 25.9, time: 49, clr: 643, run: 444}]]);
+  check('kerekítési eltérésből nem lesz regen', r.log.length === 0, JSON.stringify(r.log));
+  r = await full([[5, 5, {...cool, dist: 5.2, time: 21, clr: 621, run: 140}], [86400, 5, {...cool, dist: 25.9, time: 49, clr: 12, run: 444}]]);
+  check('hibakódtörlés (a számláló visszaugrik) nem regen', r.log.length === 0, JSON.stringify(r.log));
+  const hd = {...on, tIn: 620, dist: 47.5, sootCalc: 14.6, sootMeas: 19, time: 50, clr: 703, run: 520};
+  r = await full([[5, 5, {...hd, tIn: 490}], [5, 6, hd], [1030, 1, {...cool, tIn: 480, dist: 0, clr: 724, run: 1590}], [5, 3, {...cool, tIn: 450, dist: 0, time: 0.5, clr: 724, run: 1600}]]);
+  check('adathézagban véget ért regen: visszaszámolt időtartam (~17 perc)', r.log.length === 1 && r.log[0].est && r.log[0].dur > 960 && r.log[0].dur < 1080 && !r.log[0].durMin, JSON.stringify(r.log));
+  r = await full([[5, 5, {...hd, tIn: 490}], [5, 6, hd], [9000, 4, {...cool, dist: 0, time: 0.5, clr: 724, run: 300}]]);
+  check('közben leállt a motor: az időtartam csak alsó korlát', r.log.length === 1 && r.log[0].durMin && !r.log[0].est, JSON.stringify(r.log));
+  r = await full([[5, 3, {...cool, dist: 0, time: 0.6, clr: 381, run: 900}], [86400, 1, {...cool, tIn: 640, dist: 0, time: 0.1, clr: 422, run: 2449}], [5, 5, {...cool, tIn: 640, dist: 0, time: 0.1, clr: 422, run: 2470}], [5, 60, {...cool, tIn: 300, dist: 0, time: 2, clr: 422, run: 2700}]]);
+  check('csatlakozáskor még forró, már nullázott regen nem kétszer szerepel', r.log.length === 1 && r.log[0].intervalMax === 41, JSON.stringify(r.log));
+  const id = await page.evaluate(() => {
+    const D = window.__dpf, m = (i, tAfter, dp) => ({ts: 1.8e12 + i * 5000, dp, vflow: 9.5, speed: 0, rpm: 980, coolant: 88, tBefore: 250, tAfter, sootMeas: 7});
+    return [D.idleFromSamples([...Array(12)].map((_, i) => m(i, i < 6 ? 490 : 420, i < 6 ? 52 : 38))), D.idleFromSamples([...Array(6)].map((_, i) => m(i, 500, 53)))];
+  });
+  check('alapjárat: a regen utáni forró szakasz nem keveredik a mérésbe', id[0][0].v === 38 && !id[0][0].hot && id[1][0].v === 53 && id[1][0].hot === true, JSON.stringify(id));
+  const dr = await page.evaluate(() => {
+    const D = window.__dpf, m = (i, active, dpRes) => ({ts: 1.8e12 + i * 5000, active, dpRes, vflow: 60, speed: 80, sootMeas: 15});
+    return [D.driveFromSamples([...Array(30)].map((_, i) => m(i, i < 20 ? 1 : 0, i < 20 ? 3.6 : 5))), D.driveFromSamples([...Array(30)].map((_, i) => m(i, 1, 3.6)))];
+  });
+  check('menet közbeni ellenállás: a regen alatti minták kimaradnak', dr[0].length === 1 && dr[0][0].v === 5 && dr[0][0].n === 10 && dr[1].length === 0, JSON.stringify(dr));
   // Állapot fül: az olajszint-érzékelő nem minősít, a korom-jelzés igen
   const h = await page.evaluate(() => {
     const D = window.__dpf, t = Date.now() - 3600000;
@@ -555,8 +588,30 @@ async function allapotgep(browser){
   check('olajszint: nyers érték, minősítés nélkül, pálcára utal', oil.c === '' && /pálcával/.test(oil.h) && !/min/.test(oil.v), JSON.stringify(oil));
   check('az olajszint nem befolyásolja az értékelést', /kevés az adat/.test(h.a.verdict), h.a.verdict);
   check('korom-jelzés bekerül az értékelésbe és a szerviz-összefoglalóba', /elfogyása után/.test(h.b.verdict) && /túl hosszú, korom nélkül is futott/.test(h.rep) && /pálcával/.test(h.rep), h.b.verdict + ' | ' + h.rep);
-  await tab(page, 'state'); await shot(page, 'allapot');
+  await tab(page, 'state');
+  await page.click('#btnDip_high'); await page.click('#btnOil');
+  check('olajcsere: az első koppintás még nem rögzít', /még nincs rögzítve/.test(await text(page, '#hOil')) && /Koppints újra/.test(await text(page, '#btnOil')), await text(page, '#hOil'));
+  await page.click('#btnOil');
+  check('olajcsere után a régi pálcás érték nem számít', !(await page.evaluate(() => window.__dpf.health().items.some(i => i.k === 'dip'))));
+  await page.click('#btnDip_high');
+  check('max fölötti pálca bekerül az értékelésbe', /max fölött/.test(await text(page, '#hVerdict')), await text(page, '#hVerdict'));
+  await page.click('#btnDip_ok');
+  check('két percen belül javítható elkoppintás', !/max fölött/.test(await text(page, '#hVerdict') + await text(page, '#hOil')), await text(page, '#hOil'));
+  await page.reload(); await page.evaluate(() => window.__dpf.bootP); await tab(page, 'state');
+  check('az olajcsere és a pálca újratöltés után megmarad', /Utolsó olajcsere/.test(await text(page, '#hOil')) && /min\. és max/.test(await text(page, '#hOil')), await text(page, '#hOil'));
+  await shot(page, 'allapot');
   noErrors(errors); await ctx.close();
+}
+/* ---------- 17. Félbehagyott regen utáni indulás, korábban megbukott teszt ---------- */
+async function esedekes(browser){
+  const {ctx, page, errors} = await open(browser, {regenStart: 900, regenEnd: 950, soot0: 21, glowPast: true});
+  await connectOk(page);
+  check('banner: regenerálás esedékes, ha a számított és a mért korom is a küszöbnél van', await until(page, () => /esedékes/.test(document.getElementById('banner').textContent), null, 8000), await text(page, '#banner'));
+  await tab(page, 'log'); await page.click('#btnDtc');
+  check('0x60 státusz: korábban megbukott, most nem aktív', await until(page, () => /Korábban megbukott, most nem aktív:.*P067300/.test(document.getElementById('dtcOut').textContent), null, 15000), await text(page, '#dtcOut'));
+  check('a korábban megbukott teszt nincs a „nem futott le” számban', /2 bejegyzés/.test(await text(page, '#dtcOut')) && /VAG motorvezérlő \(UDS 19\): nincs/.test(await text(page, '#dtcOut')), await text(page, '#dtcOut'));
+  check('bekerül a szerviz-összefoglalóba', /Korábban megbukott.*P067300/.test(await page.evaluate(() => window.__dpf.reportText())));
+  await readOnlyChecks(page); noErrors(errors); await ctx.close();
 }
 
 (async () => {
@@ -575,7 +630,7 @@ async function allapotgep(browser){
       [nyomas, 'Nyomáskülönbség (14F5), regen-védelem, offset'], [munkamenet, 'Kiterjesztett munkamenet elvesztése és helyreállítása'],
       [regenSzakadasban, 'BLE-szakadás közben indult regen: nincs munkamenet-váltás'], [regenCsatlakozaskor, 'Csatlakozás futó regen közben, utána pótolt DID-próba'],
       [atvilagitas, 'Teljes átvilágítás'], [atvilagitasHibak, 'Átvilágítás: mozgó autó, szakadás, felfüggesztés'], [atvilagitasRegen, 'Átvilágítás regen közben, leállítás'],
-      [nema, 'Az autó nem válaszol (CAN ERROR)'], [kesoValasz, 'Késve befutó válasz'], [allapotgep, 'Állapotgép: felfűtés, kiégés, késői nullázódás']]) {
+      [nema, 'Az autó nem válaszol (CAN ERROR)'], [kesoValasz, 'Késve befutó válasz'], [allapotgep, 'Állapotgép: felfűtés, kiégés, késői nullázódás'], [esedekes, 'Esedékes regen, korábban megbukott teszt']]) {
       if (only.length && !only.includes(fn.name)) continue;
       scen = fn.name; console.log(`\n▶ [${name}] ${label}`);
       try { await fn(browser); } catch (e) { check('a forgatókönyv hiba nélkül lefut', false, e.stack); }

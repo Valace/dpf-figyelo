@@ -92,6 +92,13 @@ label.chk input{width:22px;min-height:22px}
   <div class="card"><table id="hTable"><tbody></tbody></table><div class="note" style="margin-top:8px">A határok műhely- és fórumértékek, nem gyári előírások. A hamu számított érték. Az app nem lát repedést vagy olvadt betétet, azt csak kiszerelve lehet megállapítani.</div></div>
   <h2>Alapjárati nyomáskülönbség</h2>
   <div class="card"><canvas class="spark" id="sp-idle"></canvas><div id="hIdle" class="sub">–</div></div>
+  <h2>Regenek közti táv</h2>
+  <div class="card"><canvas class="spark" id="sp-iv"></canvas><div id="hIv" class="sub">–</div></div>
+  <h2>Olaj</h2>
+  <div class="card"><div id="hOil" class="sub"></div>
+    <div class="note" style="margin-top:10px">Pálcás ellenőrzés (vízszintesen, leállítás után legalább 10 perccel):</div>
+    <div class="row" style="margin-top:6px"><button id="btnDip_low">Min. alatt</button><button id="btnDip_ok">Rendben</button><button id="btnDip_high">Max fölött</button></div>
+    <div class="row" style="margin-top:12px"><input type="date" id="oilDate" aria-label="Olajcsere dátuma"><button id="btnOil">Olajcsere rögzítése</button></div></div>
   <h2>Tisztítás vagy csere</h2>
   <div class="card"><div id="hClean" class="sub"></div><div class="row" style="margin-top:8px"><button id="btnClean">Tisztítás / csere rögzítése</button></div></div>
   <h2>Szerviznek</h2>
@@ -196,7 +203,7 @@ const DECODERS = {
   k10:b=>b.length<2?NaN:(((b[0]<<8)|b[1])-2731)/10
 };
 const SVC = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2','0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb'];
-const VERSION = 'v12';
+const VERSION = 'v13';
 const errStr = e => e == null ? 'ismeretlen hiba' : (typeof e === 'string' ? e : (e.message || e.name || (()=>{ try { return JSON.stringify(e); } catch { return String(e); } })()));
 
 /* ---------- Parancs-engedélyezőlista (csak olvasás) ----------
@@ -490,7 +497,7 @@ async function connect(){
     await elm.connect(device);
     step = 'ELM327 inicializálás';
     const alive = await initElm();
-    connected = true; setConnectedUi(true); sessTs = Date.now(); idleBuf = [];
+    connected = true; setConnectedUi(true); sessTs = Date.now(); idleBuf = []; drvBuf = [];
     await bootP;   // az indításkori újraszámolás előbb fusson le, mint az élő felismerés
     // Ha az autó nem válaszol, NEM próbálunk DID-eket: a próba kitörölné a már ismert hozzárendelést. Az ecuWait pótolja.
     if (alive) { ecuLost = false; needProbe = false; await probe(false); await discoverPids(); }
@@ -697,7 +704,7 @@ const T_IN_KEYS = () => mapping.tBefore ? ['tBefore'] : ['dpfInT','egt3'];
 function tIn(){ for (const k of T_IN_KEYS()) { const t = fvn(k); if (t != null) return t; } return null; }
 function liveInput(now){
   return {ts:now, tIn:tIn(), dist:fvn('distRegen'), sootCalc:fvn('sootCalc'), sootMeas:fvn('sootMeas'), engine:engineState(),
-    durActive: mapping.regenDur && ageOk('regenDur', 5000) ? values.regenDur > 0 : null, odo:fv('odo'), time:fvn('timeRegen'), res:fvn('speed') === 0 ? fvn('dpRes') : null};   // ellenállás csak állva: menet közben a gázáram ingadozása elnyomja a különbséget
+    durActive: mapping.regenDur && ageOk('regenDur', 5000) ? values.regenDur > 0 : null, odo:fv('odo'), time:fvn('timeRegen'), clr:fvn('distClr', 15000), run:fvn('runtime', 30000), res:fvn('speed') === 0 ? fvn('dpRes') : null};   // ellenállás csak állva: menet közben a gázáram ingadozása elnyomja a különbséget
 }
 /* Ha nincs DID-es DPF-hőmérséklet, a 7C/78 PID-et minden ciklusban olvassuk (tartalék a felismeréshez) */
 const tempPids = () => mapping.tBefore ? [] : ['7C','78'].filter(p => supported.includes(p));
@@ -776,10 +783,11 @@ async function readUdsDtcs(){
   for (let k = 0; k + 3 < b.length; k += 4) {
     const num = (b[k] << 16) | (b[k+1] << 8) | b[k+2], st = b[k+3];
     const c = {szam:num, hex:num.toString(16).toUpperCase().padStart(6,'0'), kod:String(num).padStart(5,'0'), status:st.toString(16).toUpperCase().padStart(2,'0'),
-      aktiv:!!(st & 1), fuggo:!!(st & 4), megerositett:!!(st & 8), lampa:!!(st & 0x80), nev:VAG_DTC_NAMES[num] || null};
+      aktiv:!!(st & 1), fuggo:!!(st & 4), megerositett:!!(st & 8), lampa:!!(st & 0x80), korabban:!!(st & 0x20), nev:VAG_DTC_NAMES[num] || null};
     (st & 0x0D ? codes : inactive).push(c);
   }
-  return {codes, nemHiba:inactive.length, nemHibaKodok:inactive, raw:hex};
+  // 0x20 = „a teszt a hibatörlés óta legalább egyszer megbukott”: most nem hiba, de nem is „le nem futott teszt”
+  return {codes, korabbi:inactive.filter(c => c.korabban), nemHiba:inactive.filter(c => !c.korabban).length, nemHibaKodok:inactive.filter(c => !c.korabban), raw:hex};
 }
 let lastDtc = null;
 async function readAllDtcs(){
@@ -790,13 +798,14 @@ async function readAllDtcs(){
   lastDtc = r; return r;
 }
 function vagDtcText(c){
-  const fl = [c.aktiv && 'aktív', c.fuggo && 'függő', c.megerositett && 'megerősített', c.lampa && 'lámpa'].filter(Boolean).join(', ');
+  const fl = [c.aktiv && 'aktív', c.fuggo && 'függő', c.megerositett && 'megerősített', c.lampa && 'lámpa', c.korabban && !c.aktiv && 'korábban megbukott, most nem aktív'].filter(Boolean).join(', ');
   return `${esc(c.kod)} [0x${esc(c.hex)}]${c.nev ? ' – ' + esc(c.nev) : ''} (státusz 0x${esc(c.status)}: ${esc(fl)})`;
 }
 function renderDtc(r){
   const list = x => !x ? '–' : x.err ? 'hiba: ' + esc(x.err) : (x.codes.length ? x.codes.map(c => typeof c === 'string' ? esc(c) : vagDtcText(c)).join('<br>') : 'nincs');
-  const v = r.vag, rest = v && !v.err && v.nemHiba ? `<br><span class="note">${esc(v.nemHiba)} bejegyzés: a teszt nem futott le, nem hiba</span>` : '';
-  $('dtcOut').innerHTML = `<b>Hibalámpa:</b> ${r.hibalampa == null ? '–' : (r.hibalampa ? 'ég' : 'nem ég')}<br><b>Tárolt (OBD 03):</b> ${list(r.tarolt)}<br><b>Függő (07):</b> ${list(r.fuggo)}<br><b>Állandó (0A):</b> ${list(r.allando)}<br><b>VAG motorvezérlő (UDS 19):</b> ${list(v)}${rest}`;
+  const v = r.vag, past = v && !v.err && v.korabbi && v.korabbi.length ? `<br><b class="o">Korábban megbukott, most nem aktív:</b> ${v.korabbi.map(vagDtcText).join('<br>')}` : '';
+  const rest = v && !v.err && v.nemHiba ? `<br><span class="note">${esc(v.nemHiba)} bejegyzés: a teszt nem futott le, nem hiba</span>` : '';
+  $('dtcOut').innerHTML = `<b>Hibalámpa:</b> ${r.hibalampa == null ? '–' : (r.hibalampa ? 'ég' : 'nem ég')}<br><b>Tárolt (OBD 03):</b> ${list(r.tarolt)}<br><b>Függő (07):</b> ${list(r.fuggo)}<br><b>Állandó (0A):</b> ${list(r.allando)}<br><b>VAG motorvezérlő (UDS 19):</b> ${list(v)}${past}${rest}`;
 }
 
 const SAMPLE_KEYS = ['odo','rpm','speed','coolant','oilTemp','sootCalc','sootMeas','ash','distRegen','timeRegen','regenDur','tBefore','tAfter','tSurface','dp','vflow','dpRes','fuelRegen'];
@@ -828,15 +837,20 @@ function makeSample(ts){
    - túl hosszú (v12): ≥ 25 perc forrón (javasolt érték, nem gyári; adathézagból legfeljebb 10 perc számít bele)
    - elfogyott korom (v12): legalább 3 percig < 2 g számított, de ≥ 8 g mért korom forró DPF-nél: a mért érték a nyomásból jön,
      tehát ilyenkor nem korom okozza az ellenállást (2026-12-23 délután: 0,4 g számított, 9–11 g mért)
+   - kimaradt regen (v13): a „km a hibakódtörlés óta” (OBD 31) és a „km a regen óta” együtt nő. Ha az első ≥ 3 km-rel többet nőtt,
+     közben volt egy nem látott nullázódás (2026-12-26 → 27: 119 km ↔ 0 km; 12-25 → 26: 80 km ↔ 45 km)
+   - adathézagban véget ért regen (v13): a nullázódás ideje = most − „idő a regen óta”, ha a motor azóta végig járt (OBD 1F);
+     enélkül az időtartam csak alsó korlát (durMin), és nem számít az átlagba (2026-12-26: 31 mp helyett 17 perc)
    - új regen csak akkor indulhat, ha az előző nullázódással vagy motorleállással lezárult */
 const RG = {START:520, REARM:480, COOL:450, COOL_HOLD:180000, COOL_MAXGAP:60000, LONG_GAP:60*60000, RESET_GAP:30000, MEAS_BASE:5.24, CALC_JUMP:3, RATE_MIN_D:2, OFF_CYCLES:2,
   BURN_T:400, BURN_HOLD:60000, BURN_SOOT:11, BURN_FRAC:0.5, TIME_GAP:60000, LATE_RESET:600000,
-  LONG:25*60000, HOT_MAXGAP:600000, NS_CALC:2, NS_MEAS:8, NS_HOLD:180000};
+  LONG:25*60000, HOT_MAXGAP:600000, NS_CALC:2, NS_MEAS:8, NS_HOLD:180000, MISS_KM:3, REFINE:300000};
 const PENDING = 'ellenőrzés…';
 const ST_DONE = 'befejezett', ST_BURN = 'befejezett (kiégett, a km-számláló még nem nullázódott)', ST_ENGINE = 'megszakadt (motor leállt, nem nullázódott)', ST_GAP = 'megszakadt (hosszú adathézag, nem nullázódott)';
 function newRegenState(){ return {active:false, curId:null, pendingId:null, lastHotTs:null, lastFreshTs:null, lastTInTs:null, lastDist:null, lastDistTs:null, lastSeenDist:null,
   calcBase:null, calcBaseTs:null, measBase:null, measBaseTs:null, offCount:0, coolSince:null, rearm:false, rateHold:false, calcJump:false, prevCalc:null, rate:null, rateTs:null, prevRate:null,
-  burnSince:null, lastTime:null, lastEndId:null, prep:null, prepDist:null, prepMeas:null, nsPrev:false}; }
+  burnSince:null, lastTime:null, lastEndId:null, prep:null, prepDist:null, prepMeas:null, prepCalc:null, nsPrev:false,
+  clrRef:null, clrFor:null, refine:null}; }
 /* s: {ts, tIn, dist, sootCalc, sootMeas, engine(true/false/null), offConfirmed, durActive(true/false/null), odo} – csak friss értékek, különben null.
    Visszaad: események listája [{type:'start'|'resume'|'end'|'resolved'|'unobserved', e}] */
 function regenStep(st, log, s){
@@ -872,7 +886,7 @@ function regenStep(st, log, s){
   // Lezárás időpontja, ha a regen már nem volt forró (hézag vagy hűlés után derül ki): az utolsó forró pillanat
   const lastHot = () => (st.lastHotTs != null && now - st.lastHotTs > 10000) ? st.lastHotTs : now;
   // 1. Számított korom ugrása (az ECU a regen indításakor a számítottat a mért értékre állítja) → számított alapérték érvénytelen
-  let jumped = false;
+  let jumped = false; const calcWas = st.prevCalc;
   if (s.sootCalc != null) { if (st.prevCalc != null && s.sootCalc - st.prevCalc > RG.CALC_JUMP) { jumped = true; st.calcJump = true; st.calcBase = null; st.calcBaseTs = null; } st.prevCalc = s.sootCalc; }
   // 2. Km-számláló nullázódása (>1 km-ről <0,5 km-re, vagy >1 km-es csökkenés). Tartalék: a követett regen saját kezdő/max km-értéke
   const tracked = cur || pend;
@@ -885,28 +899,73 @@ function regenStep(st, log, s){
   const late = lastEnd && !lastEnd.distReset && !lastEnd.unobserved && (lastEnd.burned || (!viaTime && lastEnd.endReason === 'motor' && lastEnd.end != null && now - lastEnd.end < RG.LATE_RESET)) ? lastEnd : null;
   if (reset) {
     const win = gap > RG.RESET_GAP ? (st.lastDistTs ?? st.lastFreshTs) : null;   // a nullázódás egy adathézagban történt
-    const mark = e => { e.distReset = true; e.resetTs = now; if (win) e.resetFrom = win; };
-    if (cur) { mark(cur); close(cur, win ? lastHot() : now, ST_DONE, 'nullázódás'); }
+    const mark = e => { e.distReset = true; e.resetTs = now; if (win) { e.resetFrom = win; st.refine = {id:e.id, from:win, to:now}; } st.clrFor = e.id; };
+    if (cur) { mark(cur); close(cur, win ? lastHot() : now, ST_DONE, 'nullázódás'); if (win) cur.durMin = true; }
     else if (pend) { mark(pend); resolve(pend, ST_DONE); }
     else if (late) { mark(late); resolve(late, ST_DONE); }   // már lezárt (kiégett vagy épp leállított) regen késői nullázódása
     else if (hot && !viaTime) {   // első észleléskor már a regen vége: csak a "farka" látszik
       const e = {id:now, start:now, end:now, dur:0, status:ST_DONE, partial:true, tail:true, sootCalc0:s.sootCalc, sootMeas0:s.sootMeas, sootCalc1:s.sootCalc, sootMeas1:s.sootMeas, maxT:s.tIn,
         dist0:d, distEnd:d, interval:null, intervalMin:ref, distReset:true, resetTs:now, endReason:'nullázódás'};
-      if (win) e.resetFrom = win;
       while (log.some(x => x.id === e.id)) e.id++;
-      log.unshift(e); ev.push({type:'end', e});
+      mark(e); log.unshift(e); ev.push({type:'end', e});
     } else {
       const e = {id:now, start:now, end:now, from:st.lastDistTs, unobserved:true, dur:null, interval:null, intervalMin:ref, status:'befejezett (nem figyelt)'};
       while (log.some(x => x.id === e.id)) e.id++;
+      st.clrFor = e.id; if (win) st.refine = {id:e.id, from:win, to:now};
       log.unshift(e); ev.push({type:'unobserved', e});
     }
     // új ciklus: alapértékek és növekedési ütem újraindul
-    if (st.rate) st.prevRate = st.rate;
+    if (st.rate) st.prevRate = {...st.rate, ts:st.rateTs};
     st.rate = null; st.rateTs = null; st.rateHold = false; st.calcJump = false;
     st.calcBase = null; st.calcBaseTs = null; st.measBase = null; st.measBaseTs = null;
     st.prep = null; st.lastEndId = null;
     st.rearm = !viaTime && (s.tIn == null || s.tIn >= RG.REARM);   // amíg forró a DPF, nem indulhat "új" regen
     cur = null; pend = null;
+  }
+  // 2b. Km-egyeztetés: a két számláló különbségéből kiderül a nem látott nullázódás, a látottnak pedig a pontos km-állása
+  // Ha épp most észlelünk egy már nullázott, még forró regent, előbb kapjon sort (5. pont), és a következő mérésnél egyeztetünk
+  if (d != null && s.clr != null && !(hot && !st.active && !st.rearm && d < 0.5)) {
+    const c = st.clrRef, grown = c && s.clr >= c.clr ? s.clr - c.clr : null;   // csökkenés = hibakódtörlés: nincs viszonyítás
+    const seen = find(st.clrFor);
+    if (seen) {
+      seen.clrAt = s.clr - d;
+      if (grown != null && seen.interval == null) seen.intervalMax = Math.max(0, c.d + grown - d);
+    } else if (grown != null && grown - (d - c.d) >= RG.MISS_KM) {
+      // Csatlakozáskor még forró, de már nullázott regen („farok”): ugyanaz a regen, nem kell mellé külön sor
+      const tail = log.find(x => x.start > c.ts && !x.unobserved && x.partial && x.interval == null && x.dist0 != null && x.dist0 < 0.5 && x.clrAt == null);
+      const open = tail ? null : pend || (late && !late.distReset ? late : null);
+      if (tail) { tail.clrAt = s.clr - d; tail.intervalMax = Math.max(0, c.d + grown - d); }
+      else if (open) { open.distReset = true; open.resetTs = now; open.resetFrom = c.ts; open.clrAt = s.clr - d; resolve(open, ST_DONE); if (pend === open) pend = null; st.lastEndId = null; }
+      else {
+        const nx = log.filter(x => x.start > c.ts).reduce((m, x) => Math.min(m, x.start), now);
+        const e = {id:nx - 1, start:nx - 1, end:nx - 1, from:c.ts, unobserved:true, missed:true, dur:null, interval:null, intervalMin:c.d > 0.5 ? c.d : null,
+          intervalMax:Math.max(0, c.d + grown - d), clrAt:s.clr - d, status:'befejezett (nem figyelt)'};
+        while (log.some(x => x.id === e.id)) e.id--;
+        const at = log.findIndex(x => x.start <= e.start); if (at < 0) log.push(e); else log.splice(at, 0, e);
+        st.refine = {id:e.id, from:c.ts, to:nx};
+        ev.push({type:'unobserved', e});
+      }
+      if (!st.active) { st.rate = null; st.rateTs = null; st.rateHold = false; if (d >= 1) { st.measBase = null; st.measBaseTs = null; st.calcBase = null; st.calcBaseTs = null; } }
+    }
+    st.clrRef = {clr:s.clr, d, ts:now}; st.clrFor = null;
+  }
+  // 2c. Az adathézagban történt nullázódás ideje a „idő a regen óta” értékéből
+  if (st.refine) {
+    const r = st.refine, e = find(r.id);
+    if (r.at == null && s.time != null) { const at = now - s.time * 60000; if (at >= r.from - 15000 && at <= r.to + 15000) r.at = Math.min(r.to, Math.max(r.from, at)); }
+    if (!e || now - r.to > RG.REFINE) st.refine = null;
+    else if (r.at != null && s.run != null) {
+      const runFrom = now - s.run * 1000 - 15000;   // az autó mostani indítása
+      if (r.at >= runFrom) {
+        e.resetAt = r.at;
+        if (e.durMin && e.start >= runFrom && r.at > e.start) {
+          e.end = r.at; e.dur = (e.end - e.start) / 1000; e.est = true; delete e.durMin; e.hotMs = Math.max(e.hotMs || 0, e.dur * 1000);
+          if (!e.longTs && e.hotMs >= RG.LONG) e.longTs = r.at;
+        }
+        ev.push({type:'refined', e});
+      }
+      st.refine = null;
+    }
   }
   // 3. Nagyon hosszú adathézag után sincs nullázódás → a regen biztosan nem folytatódott
   if (!reset && gap > RG.LONG_GAP) {
@@ -922,7 +981,7 @@ function regenStep(st, log, s){
   }
   // 4b. Felfűtés: az ECU a számított kormot a mértre emeli, mielőtt a kipufogó felforrósodna
   if (jumped && !reset && !st.active && !pend && s.engine === true && gap < RG.TIME_GAP && !hot) {
-    st.prep = now; st.prepDist = d; st.prepMeas = s.sootMeas; ev.push({type:'prep', e:null});
+    st.prep = now; st.prepDist = d; st.prepMeas = s.sootMeas; st.prepCalc = calcWas; ev.push({type:'prep', e:null});
   }
   // 5. Indulás – vagy a szünetelő regen folytatása
   if (!st.active && hot && !st.rearm && !engineOff) {
@@ -937,7 +996,7 @@ function regenStep(st, log, s){
         interval:d != null && d >= 0.5 ? d : null, intervalMin:null,
         rateMeas:r ? r.rm : null, rateCalc:r ? r.rc : null, rateD:r ? r.d : null, measBase:st.measBase, calcBase:st.calcBase};
       while (log.some(x => x.id === e.id)) e.id++;
-      if (st.prep != null) { e.prepTs = st.prep; e.prepDist = st.prepDist; e.prepMeas = st.prepMeas; }
+      if (st.prep != null) { e.prepTs = st.prep; e.prepDist = st.prepDist; e.prepMeas = st.prepMeas; e.prepCalc = st.prepCalc; }
       log.unshift(e); st.active = true; st.curId = e.id; cur = e; st.lastEndId = null;
       st.rateHold = true; st.calcBase = null; st.calcBaseTs = null;   // az ECU a regen indításakor felülírja a számított kormot
       ev.push({type:'start', e});
@@ -1017,7 +1076,7 @@ function samplesToInputs(samples){
       if (r.v >= 5) engine = r.eng == null ? null : r.eng === 1;
       else engine = r.eng === 1 ? true : r.eng === 0 ? ((r.rpm == null || r.rpm < 300) ? false : null) : (r.rpm != null ? r.rpm >= 300 : null);
       out.push({...base, tIn:r.tBefore ?? r.dpfInT ?? r.egt3 ?? null, dist:r.distRegen ?? null, sootCalc:r.sootCalc ?? null, sootMeas:r.sootMeas ?? null,
-        engine, offConfirmed:r.off === 1, odo:r.odo ?? null, time:r.timeRegen ?? null, res:r.speed === 0 ? (r.dpRes ?? null) : null});
+        engine, offConfirmed:r.off === 1, odo:r.odo ?? null, time:r.timeRegen ?? null, clr:r.distClr ?? null, run:r.runtime ?? null, res:r.speed === 0 ? (r.dpRes ?? null) : null});
       prev = r; continue;
     }
     let didStale = false, rpmStale = false;
@@ -1058,6 +1117,8 @@ const regen = {
       else if (type === 'nosoot') { alarm('nosoot'); conLog('Regen (' + fmtTime(e.start) + '): a számított korom elfogyott (' + fmt(e.noSoot.calc, 1) + ' g), a mért magas maradt (' + fmt(e.noSoot.meas, 1) + ' g)'); }
       else if (type === 'resume') { alarm('resume'); conLog('Regen (' + fmtTime(e.start) + '): újra forró, ugyanaz a regenerálás folytatódik'); }
       else if (type === 'end') alarm(/^befejezett/.test(e.status) ? 'end' : (/megszakadt/.test(e.status) ? 'broken' : e.burned ? 'burned' : 'endCheck'));
+      else if (type === 'unobserved') conLog('Nem figyelt regenerálás ' + startText(e) + (e.intervalMax != null ? ', legfeljebb ' + fmt(e.intervalMax, 0) + ' km-es ciklus' : ''));
+      else if (type === 'refined') conLog('Nullázódás ideje visszaszámolva: ' + fmtTime(e.resetAt) + (e.est ? ', időtartam kb. ' + fmtDur(e.dur) : ''));
       else if (type === 'resolved') { conLog('Regen (' + fmtTime(e.start) + '): ' + e.status); if (/^befejezett/.test(e.status) && !e.burned) alarm('end'); }
     }
     return ev;
@@ -1079,6 +1140,7 @@ function say(txt){ try { if (!$('optSpeech').checked || !window.speechSynthesis)
 function alarm(kind){
   if (kind === 'start') { if ($('optBeep').checked) beep([880,880,1175]); say('Regenerálás indult. Ne állítsd le a motort.'); }
   else if (kind === 'prep') { if ($('optBeep').checked) beep([880]); say('Hamarosan regenerálás indul. Ha lehet, ne állítsd le a motort.'); }
+  else if (kind === 'due') { if ($('optBeep').checked) beep([880]); say('Regenerálás esedékes. Ha lehet, menj legalább húsz percet.'); }
   else if (kind === 'burned') { if ($('optBeep').checked) beep([1175,880]); say('A korom kiégett. A motor leállítható.'); }
   else if (kind === 'long') { if ($('optBeep').checked) beep([880,660]); say('A regenerálás már legalább huszonöt perce tart.'); }
   else if (kind === 'nosoot') { if ($('optBeep').checked) beep([660,660]); say('A számított korom elfogyott, de a mért érték magas maradt.'); }
@@ -1115,6 +1177,7 @@ function render(){
   if (regen.active) setBanner('regen', 'Regenerálás folyamatban' + (regen.cur && regen.cur.longTs ? ' · ' + Math.round(regen.cur.hotMs / 60000) + ' perce' : ''));
   else if (connected && ecuLost) setBanner('off', 'Az autó nem válaszol' + (adapterV != null ? ' · ' + fmt(adapterV, 1) + ' V' : ''));
   else if (regen.st.prep && anyFresh) setBanner('prep', 'Regenerálás készül · felfűtés');
+  else if (anyFresh && regenDue()) { setBanner('prep', 'Regenerálás esedékes · ha lehet, ne állj le'); if (dueSaid !== sessTs) { dueSaid = sessTs; alarm('due'); } }
   else if (connected && !anyFresh) setBanner('off', 'Nincs friss adat (gyújtás? adapter?)');
   else setBanner('ok', pend ? (pend.burned ? 'Korom kiégett · leállítható' : 'Regen szünetel · ellenőrzés…') : 'Normál üzem');
   setVal('v-sootCalc', v.sootCalc, 2, 'g', isStale('sootCalc')); setVal('v-sootMeas', v.sootMeas, 2, 'g', isStale('sootMeas'));
@@ -1134,7 +1197,7 @@ function render(){
   renderGrowth(); renderNext(); if ($('tab-state').classList.contains('act')) renderHealth();
   const c = regen.cur, last = regen.log[0];
   $('v-regen').textContent = c ? `Fut: ${fmtDur(c.dur)}${c.partial ? ' (menet közben észlelve)' : ''}${c.resumed ? ' · hűlés után folytatódott' : ''} · indulás ${fmt(c.sootMeas0,1)} g mért kormon · most ${fmt(c.lastMeas ?? c.sootMeas0,1)} g · előző óta ${c.interval != null ? fmt(c.interval,1) + ' km' : '?'}` :
-    (last ? `Utolsó: ${fmtTime(last.start)}, ${fmtDur(last.dur)}, ${statusText(last)}${last.status === PENDING && !last.burned ? ' (≥ 3 perce hűl; várom a km-számláló nullázódását vagy az újramelegedést)' : ''}` : 'Még nincs rögzített regenerálás.');
+    (last ? `Utolsó: ${last.unobserved ? startText(last) : fmtTime(last.start)}, ${durText(last)}, ${statusText(last)}${last.status === PENDING && !last.burned ? ' (≥ 3 perce hűl; várom a km-számláló nullázódását vagy az újramelegedést)' : ''}` : 'Még nincs rögzített regenerálás.');
   push('sootCalc', sc); push('sootMeas', sm); push('tBefore', tBs ? null : tB);
   spark('sp-soot', [[hist.sootCalc,'#3b9cff'],[hist.sootMeas,'#3fd06b']]);
   spark('sp-temp', [[hist.tBefore,'#ff9a3c']]);
@@ -1186,55 +1249,73 @@ function spark(id, series){
 }
 const statusText = e => e.status === PENDING && e.burned ? 'kiégett (nullázódásra vár)' : e.status;
 const pillCls = st => /^kiégett/.test(st) ? 'g' : /^befejezett/.test(st) ? 'g' : /megszakadt/.test(st) ? 'r' : st === 'folyamatban' ? 'b' : 'o';
-function intervalText(e){ return e.interval != null ? fmt(e.interval,1) + ' km' : (e.intervalMin != null && e.intervalMin > 0.5 ? '≥ ' + fmt(e.intervalMin,1) + ' km' : '–'); }
+function intervalText(e){ return e.interval != null ? fmt(e.interval,1) + ' km' : (e.intervalMax != null ? '≤ ' + fmt(e.intervalMax,0) + ' km' : e.intervalMin != null && e.intervalMin > 0.5 ? '≥ ' + fmt(e.intervalMin,1) + ' km' : '–'); }
+const durText = e => (e.durMin ? '≥ ' : e.est ? 'kb. ' : '') + fmtDur(e.dur);
 const rateText = e => (e.rateMeas != null || e.rateCalc != null) ? `${fmt(e.rateMeas, 2)} / ${fmt(e.rateCalc, 2)} g/km` + (e.rateD != null && e.interval != null && e.rateD < e.interval - 1 ? ` (${fmt(e.rateD, 1)} km-ig)` : '') : '';
 const warnText = e => [e.longTs ? 'túl hosszú' : '', e.noSoot ? 'korom nélkül is futott' : ''].filter(Boolean).join(', ');
 const resDrop = e => e.resN >= 30 && e.res0 > 0 && e.dur >= 240 ? 1 - e.res1 / e.res0 : null;
 const resText = e => resDrop(e) == null ? '' : `ellenállás ${fmt(e.res0,1)} → ${fmt(e.res1,1)}`;
 const fmtHm = t => new Date(t).toLocaleTimeString('hu-HU',{hour:'2-digit',minute:'2-digit'});
 function startText(e){
-  if (!e.unobserved) return fmtTime(e.start) + (e.partial ? '*' : '') + (e.resetFrom ? ' (nullázódás ' + (new Date(e.resetFrom).toDateString() === new Date(e.resetTs).toDateString() ? fmtHm(e.resetFrom) : fmtTime(e.resetFrom)) + '–' + fmtHm(e.resetTs) + ')' : '');
+  if (!e.unobserved) return fmtTime(e.start) + (e.partial ? '*' : '') + (e.resetAt ? ' (nullázódás kb. ' + fmtHm(e.resetAt) + ')' : e.resetFrom ? ' (nullázódás ' + (new Date(e.resetFrom).toDateString() === new Date(e.resetTs).toDateString() ? fmtHm(e.resetFrom) : fmtTime(e.resetFrom)) + '–' + fmtHm(e.resetTs) + ')' : '');
+  if (e.resetAt) return 'kb. ' + fmtTime(e.resetAt);
   const sameDay = e.from && new Date(e.from).toDateString() === new Date(e.start).toDateString();
   return '? ' + (e.from ? fmtTime(e.from) + '–' : '') + (sameDay ? fmtHm(e.start) : fmtTime(e.start));
 }
 function renderLog(){
   const L = regen.log;
   const stCell = st => { const m = /^([^(]+?)\s*\((.*)\)$/.exec(st) || [st, st, '']; return `<span class="pill ${pillCls(st)}">${esc(m[1])}</span>${m[2] ? `<div class="note" style="font-size:11px;min-width:110px">${esc(m[2])}</div>` : ''}`; };
-  $('logTable').tBodies[0].innerHTML = L.map(e => `<tr><td>${esc(startText(e))}</td><td>${stCell(statusText(e))}</td><td class="n">${esc(fmtDur(e.dur))}${warnText(e) ? `<div class="o" style="font-size:11px;white-space:normal">${esc(warnText(e))}</div>` : ''}</td><td class="n">${esc(intervalText(e))}${rateText(e) ? `<div class="note" style="font-size:11px">${esc(rateText(e))}</div>` : ''}</td><td class="n">${resText(e) ? `<div class="note" style="font-size:11px">${esc(resText(e))}</div>` : ''}${e.unobserved ? '–' : `${esc(fmt(e.sootCalc0,1))}/${esc(fmt(e.sootMeas0,1))} → ${esc(fmt(e.sootCalc1,1))}/${esc(fmt(e.sootMeas1,1))}`}</td><td class="n">${esc(fmt(e.maxT,0))}</td></tr>`).join('') || '<tr><td colspan="6" class="note">Üres.</td></tr>';
+  $('logTable').tBodies[0].innerHTML = L.map(e => `<tr><td>${esc(startText(e))}</td><td>${stCell(statusText(e))}</td><td class="n">${esc(durText(e))}${warnText(e) ? `<div class="o" style="font-size:11px;white-space:normal">${esc(warnText(e))}</div>` : ''}</td><td class="n">${esc(intervalText(e))}${rateText(e) ? `<div class="note" style="font-size:11px">${esc(rateText(e))}</div>` : ''}</td><td class="n">${resText(e) ? `<div class="note" style="font-size:11px">${esc(resText(e))}</div>` : ''}${e.unobserved ? '–' : `${esc(fmt(e.sootCalc0,1))}/${esc(fmt(e.sootMeas0,1))} → ${esc(fmt(e.sootCalc1,1))}/${esc(fmt(e.sootMeas1,1))}`}</td><td class="n">${esc(fmt(e.maxT,0))}</td></tr>`).join('') || '<tr><td colspan="6" class="note">Üres.</td></tr>';
   const S = summarize();
-  $('summary').innerHTML = L.length ? `Befejezett: <b>${S.befejezett}</b> (ebből nem figyelt: ${S.nem_figyelt}) · megszakadt: <b>${S.megszakadt}</b>${S.ellenorzes ? ' · ellenőrzés alatt: ' + S.ellenorzes : ''}<br>Átlagos intervallum (utolsó ${S.intervallum_db} befejezett, ismert km): <b>${esc(fmt(S.atlag_intervallum_km,0))} km</b><br>Átlagos időtartam (teljesen látott befejezett): <b>${esc(fmtDur(S.atlag_idotartam_s))}</b><br>Megszakadt az utolsó 10-ből: <b>${S.megszakadt_utolso10}</b><br><span class="note">* = menet közben észlelve (az eleje nem látszott). Egészséges EA288-nál jellemzően több száz km a regenerálások között.</span>` : 'Még nincs rögzített regenerálás.';
+  $('summary').innerHTML = L.length ? `Befejezett: <b>${S.befejezett}</b> (ebből nem figyelt: ${S.nem_figyelt}) · megszakadt: <b>${S.megszakadt}</b>${S.ellenorzes ? ' · ellenőrzés alatt: ' + S.ellenorzes : ''}<br>Átlagos intervallum (utolsó ${S.intervallum_db} befejezett, ismert km): <b>${esc(fmt(S.atlag_intervallum_km,0))} km</b>${S.km_ciklus_atlag != null ? `<br>Átlagos ciklus a km-számlálóból (utolsó ${S.km_ciklus_db}, a nem figyeltekkel együtt): <b>legfeljebb ${esc(fmt(S.km_ciklus_atlag,0))} km</b>` : ''}<br>Átlagos időtartam (végig ismert befejezett): <b>${esc(fmtDur(S.atlag_idotartam_s))}</b><br>Megszakadt az utolsó 10-ből: <b>${S.megszakadt_utolso10}</b><br><span class="note">* = menet közben észlelve (az eleje nem látszott). „≥” = csak ennyi látszott belőle, „kb.” = visszaszámolt érték, „≤” = a km-számlálóból adódó felső határ. Egészséges EA288-nál jellemzően több száz km a regenerálások között.</span>` : 'Még nincs rögzített regenerálás.';
 }
 async function renderSampleInfo(){ $('sampleInfo').textContent = `Tárolt minták: ${await idb.count()} (5 másodpercenként egy).`; }
 
 /* ---------- Előrejelzés, állapotértékelés ---------- */
 const median = a => { if (!a.length) return null; const b = a.slice().sort((x, y) => x - y), i = b.length >> 1; return b.length % 2 ? b[i] : (b[i-1] + b[i]) / 2; };
 let idleHist = store.get('idleHist', []);      // [{ts, v: alapjárati Δp mediánja (hPa), flow, n}] – csatlakozásonként egy
+let drvHist = store.get('drvHist', []);        // [{ts, v: ellenállás menet közben, n, sm}]
+let oil = store.get('oil', null);              // {ts, clr} – utolsó olajcsere (clr csak ha aznap rögzítették)
+let dips = store.get('dips', []);              // [{ts, s:'ok'|'high'|'low'}] – pálcás olajszint
 let cleaned = store.get('cleaned', null);      // {ts, before:{…}} – a szűrő tisztítása / cseréje
 let lastKnown = store.get('lastKnown', {});    // kapcsolat nélkül is mutatható lassú értékek
-let sessTs = 0, idleBuf = [], kmBuf = [], regBuf = [], lastKnownTs = 0;
-/* Meleg alapjárat, regen nélkül, 300 °C alatt: ugyanaz az üzemállapot, így napok között összevethető */
+let sessTs = 0, idleBuf = [], drvBuf = [], kmBuf = [], regBuf = [], lastKnownTs = 0;
+/* Meleg alapjárat, regen nélkül, a szűrő előtt 300 °C alatt. Regen után a betét még percekig forró, és ez emeli a Δp-t
+   (2026-12-30: 53 → 36 hPa három perc alatt), ezért csak a 450 °C alatti (DPF utáni) szakasz vethető össze; ha ilyen nincs, a mérés „forró” jelölést kap. */
+const IDLE_TA = 450;
+function idleRec(buf, ts, min){
+  const coolB = buf.filter(q => q.tAfter == null || q.tAfter < IDLE_TA), hotB = coolB.length < min, b = hotB ? buf : coolB;
+  if (b.length < min) return null;
+  const sm = b.map(q => q.sootMeas).filter(q => q != null), r = {ts, v:median(b.map(q => q.dp)), flow:median(b.map(q => q.vflow)), n:b.length, sm:median(sm)};
+  if (hotB) r.hot = true; return r;
+}
+/* Ellenállás menet közben, hasonló gázáramnál (50 km/h fölött, 40–90 l/s), regen nélkül: regen alatt a korom fogy, az érték nem összevethető */
+const isDrive = x => !x.active && x.dpRes != null && x.speed >= 50 && x.vflow >= 40 && x.vflow <= 90;
+const driveRec = (buf, ts, min) => buf.length < min ? null : {ts, v:median(buf.map(q => q.dpRes)), n:buf.length, sm:median(buf.map(q => q.sootMeas).filter(q => q != null))};
+function sessions(samples){
+  const out = []; let prev = 0;
+  for (const x of samples.slice().sort((a, b) => a.ts - b.ts)) { if (!out.length || x.ts - prev > 600000) out.push([]); out[out.length - 1].push(x); prev = x.ts; }
+  return out;
+}
+const driveFromSamples = samples => sessions(samples).map(S => driveRec(S.filter(isDrive), S[0].ts, 8)).filter(Boolean);
 const isIdle = x => x.dp != null && x.vflow != null && x.vflow > 3 && x.speed === 0 && x.rpm >= 700 && x.rpm <= 1150 && x.coolant >= 60 && x.tBefore != null && x.tBefore < 300;
-function idleFromSamples(samples){
-  const out = []; let cur = null, prev = 0;
-  for (const x of samples.slice().sort((a, b) => a.ts - b.ts)) {
-    if (!cur || x.ts - prev > 600000) { cur = {ts:x.ts, d:[], f:[]}; out.push(cur); }
-    prev = x.ts; if (isIdle(x)) { cur.d.push(x.dp); cur.f.push(x.vflow); }
-  }
-  return out.filter(c => c.d.length >= 5).map(c => ({ts:c.ts, v:median(c.d), flow:median(c.f), n:c.d.length}));
+const idleFromSamples = samples => sessions(samples).map(S => idleRec(S.filter(isIdle), S[0].ts, 5)).filter(Boolean);
+function putRec(H, key, rec){   // munkamenetenként egy bejegyzés
+  if (!rec) return;
+  if (H.length && H[H.length - 1].ts === rec.ts) H[H.length - 1] = rec; else H.push(rec);
+  if (H.length > 200) H.shift(); store.set(key, H);
 }
 /* Minden sikeres lekérdezési ciklus végén */
 function liveTick(){
   const now = Date.now();
-  const x = {dp:fvn('dp'), vflow:fvn('vflow'), speed:fvn('speed'), rpm:fvn('rpm'), coolant:fv('coolant'), tBefore:tIn()};
+  const x = {dp:fvn('dp'), vflow:fvn('vflow'), speed:fvn('speed'), rpm:fvn('rpm'), coolant:fv('coolant'), tBefore:tIn(), tAfter:fv('tAfter'), sootMeas:fv('sootMeas'), dpRes:fvn('dpRes')};
   if (!regen.active && isIdle(x)) {
     idleBuf.push(x); if (idleBuf.length > 200) idleBuf.shift();
     if (idleBuf.length >= 10 && idleBuf.length % 5 === 0) {
-      const rec = {ts:sessTs, v:median(idleBuf.map(q => q.dp)), flow:median(idleBuf.map(q => q.vflow)), n:idleBuf.length};
-      if (idleHist.length && idleHist[idleHist.length - 1].ts === sessTs) idleHist[idleHist.length - 1] = rec; else idleHist.push(rec);
-      if (idleHist.length > 200) idleHist.shift();
-      store.set('idleHist', idleHist);
+      putRec(idleHist, 'idleHist', idleRec(idleBuf, sessTs, 10));
     }
   }
+  if (!regen.active && isDrive(x)) { drvBuf.push(x); if (drvBuf.length > 600) drvBuf.shift(); if (drvBuf.length >= 20 && drvBuf.length % 10 === 0) putRec(drvHist, 'drvHist', driveRec(drvBuf, sessTs, 20)); }
   const d = fvn('distRegen'), m = fvn('sootMeas'), c = fvn('sootCalc');
   if (d != null && m != null && !regen.active) {
     const l = kmBuf[kmBuf.length - 1];
@@ -1245,7 +1326,7 @@ function liveTick(){
   if (!regen.active) regBuf = []; else if (c != null) { regBuf.push({ts:now, c}); while (now - regBuf[0].ts > 150000) regBuf.shift(); }
   if (now - lastKnownTs > 30000) {
     lastKnownTs = now;
-    for (const k of ['ash','ashLimit','oilLevel','oilMin']) if (fresh(k)) lastKnown[k] = values[k];
+    for (const k of ['ash','ashLimit','oilLevel','oilMin','distClr']) if (fresh(k)) lastKnown[k] = values[k];
     store.set('lastKnown', lastKnown);
   }
 }
@@ -1253,6 +1334,12 @@ function liveTick(){
 function triggerSoot(log = regen.log){
   const a = log.filter(e => e.prepMeas != null || (!e.unobserved && e.sootCalc0 >= 18 && e.sootMeas0 != null)).slice(0, 5).map(e => e.prepMeas ?? e.sootMeas0);
   return median(a) ?? 21;
+}
+/* A vezérlő már kérte a regent (a számított kormot a mért szintjére emelte), de még nem forró a szűrő – pl. félbehagyott regen utáni újraindításkor */
+let dueSaid = null;
+function regenDue(){
+  const c = fv('sootCalc'), m = fv('sootMeas'), T = triggerSoot() * 0.9;
+  return !regen.active && !regen.pending && engineState() === true && c != null && m != null && c >= T && m >= T;
 }
 function forecast(m = fv('sootMeas'), buf = kmBuf){
   if (m == null || regen.active) return null;
@@ -1292,14 +1379,21 @@ function health(){
   const since = cleaned ? cleaned.ts : 0, items = [], lvl = (v, o, r) => v == null ? '' : v >= r ? 'r' : v >= o ? 'o' : 'g';
   const ash = known('ash'), lim = known('ashLimit');
   items.push({k:'ash', n:'Hamu (számított)', v:ash == null ? '–' : fmt(ash, 1) + ' g' + (lim != null ? ` / ${fmt(lim, 0)} g határ` : ' (határ ismeretlen)'), c:ash != null && lim != null ? lvl(ash / lim, 0.85, 1) : ''});
-  const ih = idleHist.filter(x => x.ts >= since), idle = ih.length ? ih[ih.length - 1].v : null;
-  items.push({k:'idle', n:'Nyomáskülönbség meleg alapjáraton', v:idle == null ? '–' : fmt(idle, 0) + ' hPa', c:lvl(idle, 15, 25)});
+  const ih = idleHist.filter(x => x.ts >= since), ic = ih.filter(x => !x.hot), ir = ic.length ? ic[ic.length - 1] : ih[ih.length - 1], idle = ir ? ir.v : null;
+  items.push({k:'idle', n:'Nyomáskülönbség meleg alapjáraton', v:idle == null ? '–' : fmt(idle, 0) + ' hPa' + (ir.hot ? ' (forró szűrőnél)' : ''), c:lvl(idle, 15, 25)});
+  const dh = drvHist.filter(x => x.ts >= since), drive = dh.length ? dh[dh.length - 1].v : null;
+  if (drive != null) items.push({k:'drive', n:'Ellenállás menet közben (50 km/h fölött)', v:fmt(drive, 1) + ' hPa/(l/s)', c:'', h:'nincs ismert határ, a változása számít'});
   const iv = intervals(), im = median(iv.slice(0, 3));
   items.push({k:'interval', n:'Regenek közti táv (utolsó 3)', v:im == null ? '–' : fmt(im, 0) + ' km', c:im == null ? '' : im < 100 ? 'r' : im < 250 ? 'o' : 'g'});
   const be = regen.log.find(e => e.start >= since && resDrop(e) != null && e.sootMeas0 - (e.sootMeas1 ?? e.lastMeas ?? e.sootMeas0) >= 8), drop = be ? resDrop(be) : null;
   items.push({k:'burn', n:'Ellenállás csökkenése a korom kiégésekor', v:drop == null ? '–' : fmt(drop * 100, 0) + '%', c:drop == null ? '' : drop < 0.2 ? 'r' : drop < 0.4 ? 'o' : 'g'});
-  const rt = regen.st.rate && regen.st.rate.ratio != null ? regen.st.rate : null, ratio = rt && (regen.st.rateTs || 0) >= since ? rt.ratio : null;
-  items.push({k:'ratio', n:'Mért / számított koromnövekedés', v:ratio == null ? '–' : fmt(ratio, 1) + '×', c:lvl(ratio, 1.7, 3)});
+  const st = regen.st, rt = st.rate && st.rate.ratio != null && (st.rateTs || 0) >= since ? st.rate : null;
+  // Regen után, 2 km-ig még nincs új arány: addig az előző ciklusé látszik (tisztítás előtti érték nem)
+  const pv = !rt && st.prevRate && st.prevRate.ratio != null && (!since || (st.prevRate.ts || 0) >= since) ? st.prevRate : null;
+  const ratio = rt ? rt.ratio : pv ? pv.ratio : null;
+  items.push({k:'ratio', n:'Mért / számított koromnövekedés' + (pv ? ' (előző ciklus)' : ''), v:ratio == null ? '–' : fmt(ratio, 1) + '×', c:lvl(ratio, 1.7, 3)});
+  const pq = regen.log.find(e => e.start >= since && e.prepCalc != null && e.prepMeas != null);
+  if (pq) items.push({k:'req', n:'Korom a legutóbb látott regenerálási kéréskor', v:`${fmt(pq.prepCalc, 1)} g számított, ${fmt(pq.prepMeas, 1)} g mért`, c:lvl(pq.prepMeas / Math.max(pq.prepCalc, 0.1), 1.7, 3)});
   const z = dpOffset && dpOffset.ts >= since ? dpOffset.v : null;
   items.push({k:'zero', n:'Nyomásérzékelő nullpontja', v:z == null ? '–' : fmt(z, 0) + ' hPa', c:lvl(z == null ? null : Math.abs(z), 2.01, 8)});
   const lr = regen.log.filter(e => e.start >= since && e.hotMs != null && !e.unobserved).slice(0, 5), longest = lr.length ? Math.max(...lr.map(e => e.hotMs)) : null, ns = lr.find(e => e.noSoot);
@@ -1308,6 +1402,8 @@ function health(){
   // Az olajszint-érzékelő 2026-12-23-án a pálcának ellentmondott (min. alatt ↔ max. felett): nyers érték, minősítés és összevetés nélkül
   const ol = known('oilLevel');
   if (ol != null) items.push({k:'oil', n:'Olajszint-érzékelő nyers értéke', v:fmt(ol, 1) + ' mm', c:'', h:'nem megbízható, pálcával ellenőrizd'});
+  const dip = dips.length ? dips[dips.length - 1] : null, dipOk = dip && (!oil || dip.ts >= oil.ts) ? dip : null;
+  if (dipOk) items.push({k:'dip', n:`Olajszint pálcával (${fmtTime(dipOk.ts)})`, v:DIP[dipOk.s], c:dipOk.s === 'ok' ? 'g' : 'r'});
   const C = Object.fromEntries(items.map(i => [i.k, i.c]));
   let verdict, cls;
   if (C.idle === 'r' && (C.zero === 'o' || C.zero === 'r')) { cls = 'o'; verdict = 'Magas a nyomáskülönbség, de az érzékelő nullpontja is eltér. Előbb az érzékelőt és a csöveit nézesd meg.'; }
@@ -1320,26 +1416,57 @@ function health(){
   else if (C.idle === 'g' && C.interval === 'g') { cls = 'g'; verdict = 'A mért adatok alapján a szűrő rendben van.'; }
   else if (items.some(i => i.c === 'o' || i.c === 'r')) { cls = 'o'; verdict = 'Van figyelendő érték, de még nem egyértelmű hiba.'; }
   else { cls = ''; verdict = 'Még kevés az adat az értékeléshez. Kell hozzá egy perc meleg alapjárat és legalább egy regenerálás.'; }
-  return {items, verdict, cls, idle, interval:im, ash, ratio, drop};
+  if (dipOk && dipOk.s === 'high') { cls = 'r'; verdict += ' Az olajszint max fölött van: előbb olaj- és szűrőcsere, olajat ne tölts bele.'; }
+  if (dipOk && dipOk.s === 'low') { cls = 'r'; verdict += ' Az olajszint minimum alatt van: indulás előtt pótold.'; }
+  return {items, verdict, cls, drive, idle, interval:im, ash, ratio, drop};
 }
+const DIP = {ok:'min. és max. között', high:'max fölött', low:'min. alatt'};
+/* Regen-terhelés az utolsó olajcsere óta (a gázolaj a regenek alatt kerülhet az olajba) */
+function oilLoad(){
+  const L = regen.log.filter(e => !oil || (e.end ?? e.start) >= oil.ts), first = regen.log.length ? regen.log[regen.log.length - 1].start : null;
+  const clr = known('distClr');
+  return {n:L.length, broken:L.filter(e => /megszakadt/.test(e.status)).length, min:L.reduce((a, e) => a + (e.unobserved ? 0 : e.dur || 0), 0) / 60, partial:L.some(e => e.unobserved || e.partial || e.durMin),
+    from:oil ? Math.max(oil.ts, first ?? oil.ts) : first, km:oil && oil.clr != null && clr != null && clr >= oil.clr ? clr - oil.clr : null};
+}
+function renderOil(){
+  const o = oilLoad(), d = dips.slice(-3).reverse();
+  $('hOil').innerHTML = (oil ? `Utolsó olajcsere: <b>${esc(new Date(oil.ts).toLocaleDateString('hu-HU'))}</b>${o.km != null ? ` · ${esc(fmt(o.km, 0))} km` : ''}` : 'Olajcsere még nincs rögzítve.') +
+    (o.n ? `<br>Naplózott regenerálás ${esc(fmtTime(o.from))} óta: <b>${o.n}</b>, ebből megszakadt: <b>${o.broken}</b> · látott idő: <b>${o.partial ? 'legalább ' : ''}${esc(fmt(o.min, 0))} perc</b>` : '') +
+    `<br>Pálca: ${d.length ? d.map(x => `${esc(fmtTime(x.ts))}: <b class="${x.s === 'ok' ? 'g' : 'r'}">${esc(DIP[x.s])}</b>`).join(' · ') : 'még nincs rögzítve'}`;
+}
+$('btnOil').onclick = () => {
+  const v = $('oilDate').value, today = new Date(); let t = today;
+  if (v) { const [y, m, d] = v.split('-').map(Number); t = new Date(y, m - 1, d, 12); if (t.toDateString() === today.toDateString()) t = today; }
+  if (t > today) return setStatus('Jövőbeli dátum nem rögzíthető.');
+  const b = $('btnOil'), reset = () => { b.dataset.confirm = ''; b.textContent = 'Olajcsere rögzítése'; };
+  if (b.dataset.confirm !== '1') { b.dataset.confirm = '1'; b.textContent = 'Biztos? Koppints újra'; setTimeout(reset, 4000); return; }
+  reset(); oil = {ts:t.getTime(), clr:t === today ? fv('distClr') : null}; store.set('oil', oil); renderHealth(); setStatus('Olajcsere rögzítve.');
+};
+for (const k of ['ok','high','low']) $('btnDip_' + k).onclick = () => {
+  const now = Date.now(), l = dips[dips.length - 1]; if (l && now - l.ts < 120000) dips.pop();   // elkoppintás két percen belül javítható
+  dips.push({ts:now, s:k}); if (dips.length > 50) dips.shift(); store.set('dips', dips); renderHealth();
+};
 const HL = {r:'rossz', o:'figyelendő', g:'jó', '':'nincs adat'};
 function renderHealth(){
   const h = health();
   $('hVerdict').innerHTML = `<b class="${h.cls}" style="font-size:18px">${esc(h.verdict)}</b>`;
   $('hTable').tBodies[0].innerHTML = h.items.map(i => `<tr><td>${esc(i.n)}</td><td class="n" style="white-space:normal"><b>${esc(i.v)}</b><div class="${i.c || 'note'}" style="font-size:12px">${esc(i.h || HL[i.c])}</div></td></tr>`).join('');
-  spark('sp-idle', [[idleHist.map(x => x.v), '#ff9a3c']]);
+  spark('sp-idle', [[idleHist.filter(x => !x.hot).map(x => x.v), '#ff9a3c']]);   // a forró szűrőnél mért érték nem összevethető
   const L = idleHist.slice(-4).reverse();
-  $('hIdle').textContent = L.length ? L.map(x => `${fmtTime(x.ts)}: ${fmt(x.v, 0)} hPa`).join(' · ') : 'Meleg motorral, állva, regen nélkül mér (legalább 10 mérés).';
+  $('hIdle').textContent = L.length ? L.map(x => `${fmtTime(x.ts)}: ${fmt(x.v, 0)} hPa${x.hot ? ' (forró)' : ''}${x.sm != null ? `, ${fmt(x.sm, 0)} g mért korom` : ''}`).join(' · ') : 'Meleg motorral, állva, regen nélkül mér (legalább 10 mérés).';
+  const iv = intervals(regen.log, 0).reverse(); spark('sp-iv', [[iv, '#3b9cff']]);
+  $('hIv').textContent = iv.length ? 'Legutóbbi pontos távok: ' + iv.slice(-6).reverse().map(x => fmt(x, 0)).join(' · ') + ' km' : 'Még nincs adat.';
+  renderOil();
   if (cleaned) {
     const b = cleaned.before, row = (n, a, c, u, d) => `<tr><td>${n}</td><td class="n">${a == null ? '–' : fmt(a, d) + ' ' + u}</td><td class="n"><b>${c == null ? 'még nincs' : fmt(c, d) + ' ' + u}</b></td></tr>`;
-    $('hClean').innerHTML = `Rögzítve: ${esc(fmtTime(cleaned.ts))}<table><tr><th></th><th>Előtte</th><th>Azóta</th></tr>${row('Alapjárati Δp', b.idle, h.idle, 'hPa', 0)}${row('Regenek közti táv', b.interval, h.interval, 'km', 0)}${row('Hamu', b.ash, h.ash, 'g', 1)}${row('Mért / számított', b.ratio, h.ratio, '×', 1)}</table>`;
+    $('hClean').innerHTML = `Rögzítve: ${esc(fmtTime(cleaned.ts))}<table><tr><th></th><th>Előtte</th><th>Azóta</th></tr>${row('Alapjárati Δp', b.idle, h.idle, 'hPa', 0)}${row('Ellenállás menet közben', b.drive, h.drive, '', 1)}${row('Regenek közti táv', b.interval, h.interval, 'km', 0)}${row('Hamu', b.ash, h.ash, 'g', 1)}${row('Mért / számított', b.ratio, h.ratio, '×', 1)}</table>`;
   } else $('hClean').textContent = 'A tisztítás után nyomd meg: az app elteszi a mostani értékeket, és mellettük mutatja az újakat. Az értékelés ezután csak az új méréseket használja.';
 }
 $('btnClean').onclick = () => {
   const b = $('btnClean');
   if (b.dataset.confirm !== '1') { b.dataset.confirm = '1'; b.textContent = 'Tényleg megtörtént? Koppints újra'; setTimeout(() => { b.dataset.confirm = ''; b.textContent = 'Tisztítás / csere rögzítése'; }, 4000); return; }
-  const h = health(); cleaned = {ts:Date.now(), before:{idle:h.idle, interval:h.interval, ash:h.ash, ratio:h.ratio}}; store.set('cleaned', cleaned);
-  idleBuf = []; sessTs = Date.now(); b.dataset.confirm = ''; b.textContent = 'Tisztítás / csere rögzítése'; renderHealth();
+  const h = health(); cleaned = {ts:Date.now(), before:{idle:h.idle, drive:h.drive, interval:h.interval, ash:h.ash, ratio:h.ratio}}; store.set('cleaned', cleaned);
+  idleBuf = []; drvBuf = []; sessTs = Date.now(); b.dataset.confirm = ''; b.textContent = 'Tisztítás / csere rögzítése'; renderHealth();
 };
 function reportText(){
   const h = health(), S = summarize(), d = lastDtc, L = regen.log.filter(e => !e.unobserved).slice(0, 5);
@@ -1347,8 +1474,11 @@ function reportText(){
   const bad = d && (d.tarolt?.err || d.vag?.err);
   return ['DPF-összefoglaló, ' + fmtTime(Date.now()), '', h.verdict, '', ...h.items.map(i => `- ${i.n}: ${i.v}${i.h || i.c ? ' (' + (i.h || HL[i.c]) + ')' : ''}`),
     `- Hibakódok: ${!d || bad ? 'nincs kiolvasva' : n.size ? [...n].join(', ') : 'nincs'}`,
-    `- Naplózott regenerálás: ${S.regeneralasok}, ebből megszakadt: ${S.megszakadt}`, '', 'Utolsó regenerálások:',
-    ...L.map(e => `- ${fmtTime(e.start)}: ${intervalText(e)} után, ${fmtDur(e.dur)}, mért korom ${fmt(e.sootMeas0, 1)} → ${fmt(e.sootMeas1 ?? e.lastMeas, 1)} g, ${statusText(e)}${warnText(e) ? ', ' + warnText(e) : ''}`),
+    ...(d?.vag?.korabbi?.length ? ['- Korábban megbukott, most nem aktív: ' + d.vag.korabbi.map(c => c.nev || c.kod).join(', ')] : []),
+    `- Naplózott regenerálás: ${S.regeneralasok}, ebből megszakadt: ${S.megszakadt}`,
+    ...(S.km_ciklus_atlag != null ? [`- Átlagos ciklus a km-számlálóból (utolsó ${S.km_ciklus_db}): legfeljebb ${fmt(S.km_ciklus_atlag, 0)} km`] : []),
+    ...(oil ? ['- Utolsó olajcsere: ' + new Date(oil.ts).toLocaleDateString('hu-HU')] : []), '', 'Utolsó regenerálások:',
+    ...L.map(e => `- ${fmtTime(e.start)}: ${intervalText(e)} után, ${durText(e)}, mért korom ${fmt(e.sootMeas0, 1)} → ${fmt(e.sootMeas1 ?? e.lastMeas, 1)} g, ${statusText(e)}${warnText(e) ? ', ' + warnText(e) : ''}`),
     '', 'Az értékek OBD-adapterrel olvasott motorvezérlő-adatok, a határok nem gyári előírások.'].join('\n');
 }
 $('btnReport').onclick = async () => {
@@ -1447,8 +1577,8 @@ async function deliver(name, text, type='text/csv'){
 }
 const stamp = () => new Date().toISOString().slice(0,16).replace(/[:T]/g,'-');
 $('btnCsvRegen').onclick = () => {
-  const rows = regen.log.map(e => ({kezdes:new Date(e.start).toLocaleString('hu-HU'), vege:e.end?new Date(e.end).toLocaleString('hu-HU'):'', idotartam_s:e.dur!=null?Math.round(e.dur):null, intervallum_km:e.interval, intervallum_min_km:e.intervalMin ?? null, korom_szam_elotte:e.sootCalc0, korom_mert_elotte:e.sootMeas0, korom_szam_utana:e.sootCalc1, korom_mert_utana:e.sootMeas1, max_hom_C:e.maxT, km_ora:e.odo0, menet_kozben_eszlelve:e.partial ? 1 : 0, nem_figyelt:e.unobserved ? 1 : 0, allapot:e.status, novekedes_mert_g_km:e.rateMeas ?? null, novekedes_szam_g_km:e.rateCalc ?? null, nullazodas:e.resetTs ? new Date(e.resetTs).toLocaleString('hu-HU') : ''}));
-  deliver(`regeneralasok-${stamp()}.csv`, toCsv(rows, ['kezdes','vege','idotartam_s','intervallum_km','intervallum_min_km','korom_szam_elotte','korom_mert_elotte','korom_szam_utana','korom_mert_utana','max_hom_C','km_ora','menet_kozben_eszlelve','nem_figyelt','allapot','nullazodas','novekedes_mert_g_km','novekedes_szam_g_km']));
+  const rows = regen.log.map(e => ({kezdes:new Date(e.start).toLocaleString('hu-HU'), vege:e.end?new Date(e.end).toLocaleString('hu-HU'):'', idotartam_s:e.dur!=null?Math.round(e.dur):null, intervallum_km:e.interval, intervallum_min_km:e.intervalMin ?? null, intervallum_max_km:e.intervalMax ?? null, idotartam_jelleg:e.durMin ? 'legalább' : e.est ? 'becsült' : '', korom_szam_elotte:e.sootCalc0, korom_mert_elotte:e.sootMeas0, korom_szam_utana:e.sootCalc1, korom_mert_utana:e.sootMeas1, max_hom_C:e.maxT, km_ora:e.odo0, menet_kozben_eszlelve:e.partial ? 1 : 0, nem_figyelt:e.unobserved ? 1 : 0, allapot:e.status, novekedes_mert_g_km:e.rateMeas ?? null, novekedes_szam_g_km:e.rateCalc ?? null, nullazodas:e.resetTs ? new Date(e.resetTs).toLocaleString('hu-HU') : ''}));
+  deliver(`regeneralasok-${stamp()}.csv`, toCsv(rows, ['kezdes','vege','idotartam_s','intervallum_km','intervallum_min_km','intervallum_max_km','idotartam_jelleg','korom_szam_elotte','korom_mert_elotte','korom_szam_utana','korom_mert_utana','max_hom_C','km_ora','menet_kozben_eszlelve','nem_figyelt','allapot','nullazodas','novekedes_mert_g_km','novekedes_szam_g_km']));
 };
 $('btnCsvSamples').onclick = async () => {
   const s = (await idb.all()).sort((a,b) => a.ts - b.ts).map(r => ({ido:new Date(r.ts).toLocaleString('hu-HU'), regen:r.active, ...r}));
@@ -1461,14 +1591,20 @@ $('btnDtc').onclick = async () => {
   $('dtcOut').textContent = 'Olvasás…';
   try { renderDtc(await withPause(readAllDtcs)); } catch (e) { $('dtcOut').textContent = 'Hiba: ' + errStr(e); }
 };
+/* Átlagos ciklus a km-számlálóból: a nullázódások km-állásainak különbsége, így a nem figyelt regenek is benne vannak.
+   Felső korlát: ha egy hézagban több regen is volt, a valódi ciklus rövidebb. */
+function kmCycle(L){
+  const a = []; for (const e of L) if (e.clrAt != null) { if (a.length && e.clrAt > a[a.length - 1] + 1) break; a.push(e.clrAt); if (a.length === 11) break; }
+  return {km_ciklus_db:Math.max(0, a.length - 1), km_ciklus_atlag:a.length > 1 ? (a[0] - a[a.length - 1]) / (a.length - 1) : null};
+}
 function summarize(){
   const L = regen.log, done = L.filter(e => /^befejezett/.test(e.status));
   const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
   const iv = done.filter(e => e.interval != null && e.interval > 0.5).slice(0, 10).map(e => e.interval);
-  const durs = done.filter(e => !e.unobserved && !e.partial && e.dur > 0).slice(0, 10).map(e => e.dur);
+  const durs = done.filter(e => !e.unobserved && !e.partial && !e.durMin && e.dur > 0).slice(0, 10).map(e => e.dur);
   return {regeneralasok:L.length, befejezett:done.length, nem_figyelt:done.filter(e => e.unobserved).length, megszakadt:L.filter(e => /megszakadt/.test(e.status)).length,
     ellenorzes:L.filter(e => e.status === PENDING).length, megszakadt_utolso10:L.slice(0, 10).filter(e => /megszakadt/.test(e.status)).length,
-    intervallum_db:iv.length, atlag_intervallum_km:avg(iv), atlag_idotartam_s:avg(durs)};
+    ...kmCycle(L), intervallum_db:iv.length, atlag_intervallum_km:avg(iv), atlag_idotartam_s:avg(durs)};
 }
 $('btnExport').onclick = async () => {
   const b = $('btnExport'); b.disabled = true; const old = b.textContent; b.textContent = 'Összegyűjtés…';
@@ -1506,6 +1642,7 @@ $('btnExport').onclick = async () => {
   out.did_kereses = [...$('scanTable').tBodies[0].rows].map(r => ({did:r.cells[0].textContent, nyers:r.cells[1].textContent, talalat:r.className === 'hit'}));
   out.atvilagitas = surveys;
   { const h = health(); out.allapot = {osszegzes:h.verdict, tetelek:h.items.map(({n, v, c, h:hint}) => ({nev:n, ertek:v, szint:{r:'rossz', o:'figyelendő', g:'jó'}[c] || hint || 'nincs adat'}))}; }
+  out.menet_kozbeni_ellenallas = drvHist; out.olaj = {csere:oil, palca:dips, ...oilLoad()};
   out.alapjarati_dp = idleHist; out.tisztitas = cleaned;
   out.konzol = $('conLog').textContent;
   const smp = (await idb.all()).sort((x, y) => x.ts - y.ts);
@@ -1547,6 +1684,18 @@ async function migrateV12(){
   if (store.get('v12migrated', false)) return;
   if (await idb.count()) { store.set('log_backup_v11', regen.log); store.set('rgState_backup_v11', regen.st); await rebuildFromSamples(true); }
   store.set('v12migrated', true);
+}
+/* v13 első indulás: kimaradt regenek és hézagban véget ért regenek pótlása, alapjárat és menet közbeni ellenállás újraszámolása */
+async function migrateV13(){
+  if (store.get('v13migrated', false)) return;
+  if (await idb.count()) {
+    store.set('log_backup_v12', regen.log); store.set('rgState_backup_v12', regen.st); store.set('idleHist_backup_v12', idleHist);
+    await rebuildFromSamples(true);
+    const S = await idb.all(), t0 = S.reduce((m, x) => Math.min(m, x.ts), Infinity);
+    idleHist = idleHist.filter(x => x.ts < t0 - 60000).concat(idleFromSamples(S)); drvHist = driveFromSamples(S);
+    store.set('idleHist', idleHist); store.set('drvHist', drvHist);
+  }
+  store.set('v13migrated', true);
 }
 /* v11 első indulás: a napló újraszámolása (a kiégett, de csak leállítás után nullázott regenek befejezettek), és az alapjárati Δp visszamenőleg */
 async function migrateV11(){
@@ -1742,11 +1891,11 @@ for (const b of document.querySelectorAll('nav button')) b.onclick = () => {
 };
 for (const id of ['optBeep','optSpeech','optWake','optExt']) { const el = $(id); el.checked = store.get(id, el.checked); el.onchange = () => store.set(id, el.checked); }
 
-const bootP = idb.open().then(migrateV5).then(migrateV11).then(migrateV12).then(renderSampleInfo).catch(e => conLog('indítási hiba: ' + errStr(e)));
+const bootP = idb.open().then(migrateV5).then(migrateV11).then(migrateV12).then(migrateV13).then(renderSampleInfo).catch(e => conLog('indítási hiba: ' + errStr(e)));
 renderMap(); renderLog(); renderSurvey(surveys[0]);
 if (!navigator.bluetooth) setStatus('Ez a böngésző nem támogatja a Web Bluetooth-t. iPhone-on nyisd meg a Bluefy böngészőben.');
 else setStatus('Nincs kapcsolat (' + VERSION + '). Gyújtás ráadva, DPF Scan bezárva, majd Csatlakozás.');
-window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, surveys:() => surveys, engineState, health, reportText, idleFromSamples, idleHist:() => idleHist, forecast, ecuState:() => ({ecuLost, needProbe, adapterV}), regenEta, dpState:() => ({dpOffset, extSession, extPaused})};
+window.__dpf = {VERSION, checkCmd, parseHex, hexToBytes, DECODERS, regen, values, mapping:() => mapping, supported:() => supported, regenStep, newRegenState, samplesToInputs, replayRegen, growth, fresh, RG, connect, idbAll:() => idb.all(), bootP, surveys:() => surveys, engineState, health, reportText, summarize, oilLoad, startText, durText, drvHist:() => drvHist, regenDue, driveFromSamples, idleFromSamples, idleHist:() => idleHist, forecast, ecuState:() => ({ecuLost, needProbe, adapterV}), regenEta, dpState:() => ({dpOffset, extSession, extPaused})};
 }
 </script>
 </body>
